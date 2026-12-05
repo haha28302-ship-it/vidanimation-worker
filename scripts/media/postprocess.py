@@ -10,6 +10,7 @@ import numpy as np
 from PIL import Image, ImageDraw
 
 FFMPEG = os.environ.get("FFMPEG_PATH", "ffmpeg")
+FFPROBE = os.environ.get("FFPROBE_PATH", "ffprobe")
 
 
 def run_ffmpeg(args: list[str]) -> None:
@@ -71,6 +72,18 @@ def cmd_finish(args: argparse.Namespace) -> int:
     return 0
 
 
+def _probe_dur(mp4_path: Path) -> float:
+    try:
+        raw = subprocess.check_output(
+            [FFPROBE, "-v", "error", "-show_entries", "format=duration", "-of", "default=noprint_wrappers=1:nokey=1", str(mp4_path)],
+            text=True,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        ).strip()
+        return max(0.5, float(raw))
+    except Exception:
+        return 2.0
+
+
 def cmd_contact_sheet(args: argparse.Namespace) -> int:
     out_path = Path(args.output)
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -79,34 +92,41 @@ def cmd_contact_sheet(args: argparse.Namespace) -> int:
         raise ValueError("No valid scene MP4s provided for contact sheet.")
 
     tile_w = args.tile_width
-    cols = min(args.cols, len(scenes))
-    rows = (len(scenes) + cols - 1) // cols
+    cols = 3  # Start, Mid, End per scene row
+    rows = len(scenes)
 
     tiles: list[Image.Image] = []
     with tempfile.TemporaryDirectory() as tmp:
         tmp_dir = Path(tmp)
         for idx, sc_path in enumerate(scenes, start=1):
-            frame_png = tmp_dir / f"tile_{idx:02d}.png"
-            run_ffmpeg([
-                "-sseof", "-1.2", "-i", str(sc_path),
-                "-vframes", "1", "-vf", f"scale={tile_w}:-1",
-                str(frame_png),
-            ])
-            if not frame_png.exists():
+            dur = _probe_dur(sc_path)
+            stamps = [
+                ("Start", min(0.35, dur * 0.15)),
+                ("Mid", dur * 0.50),
+                ("End", max(0.1, dur - 0.35)),
+            ]
+            for tag, ts in stamps:
+                frame_png = tmp_dir / f"tile_{idx:02d}_{tag}.png"
                 run_ffmpeg([
-                    "-i", str(sc_path),
+                    "-ss", f"{ts:.3f}", "-i", str(sc_path),
                     "-vframes", "1", "-vf", f"scale={tile_w}:-1",
                     str(frame_png),
                 ])
-            im = Image.open(frame_png).convert("RGB")
-            draw = ImageDraw.Draw(im)
-            label = f"Scene {idx}"
-            draw.rectangle([8, 8, 8 + len(label) * 9 + 16, 34], fill=(10, 15, 25))
-            draw.text((16, 14), label, fill=(248, 250, 252))
-            tiles.append(im)
+                if not frame_png.exists():
+                    run_ffmpeg([
+                        "-i", str(sc_path),
+                        "-vframes", "1", "-vf", f"scale={tile_w}:-1",
+                        str(frame_png),
+                    ])
+                im = Image.open(frame_png).convert("RGB")
+                draw = ImageDraw.Draw(im)
+                label = f"S{idx} {tag}"
+                draw.rectangle([8, 8, 8 + len(label) * 8 + 14, 32], fill=(10, 15, 25))
+                draw.text((15, 13), label, fill=(248, 250, 252))
+                tiles.append(im)
 
     tile_h = max(im.height for im in tiles)
-    gap = 12
+    gap = 10
     sheet_w = cols * tile_w + (cols + 1) * gap
     sheet_h = rows * tile_h + (rows + 1) * gap
     sheet = Image.new("RGB", (sheet_w, sheet_h), (15, 23, 42))
@@ -150,6 +170,18 @@ def cmd_image_motion(args: argparse.Namespace) -> int:
     return 0
 
 
+def _probe_dur(mp4_path: Path) -> float:
+    try:
+        raw = subprocess.check_output(
+            [FFPROBE, "-v", "error", "-show_entries", "format=duration", "-of", "default=noprint_wrappers=1:nokey=1", str(mp4_path)],
+            text=True,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        ).strip()
+        return max(0.5, float(raw))
+    except Exception:
+        return 2.0
+
+
 def cmd_contact_sheet(args: argparse.Namespace) -> int:
     out_path = Path(args.output)
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -158,34 +190,41 @@ def cmd_contact_sheet(args: argparse.Namespace) -> int:
         raise ValueError("No valid scene MP4s provided for contact sheet.")
 
     tile_w = args.tile_width
-    cols = min(args.cols, len(scenes))
-    rows = (len(scenes) + cols - 1) // cols
+    cols = 3  # Start, Mid, End per scene row
+    rows = len(scenes)
 
     tiles: list[Image.Image] = []
     with tempfile.TemporaryDirectory() as tmp:
         tmp_dir = Path(tmp)
         for idx, sc_path in enumerate(scenes, start=1):
-            frame_png = tmp_dir / f"tile_{idx:02d}.png"
-            run_ffmpeg([
-                "-sseof", "-1.2", "-i", str(sc_path),
-                "-vframes", "1", "-vf", f"scale={tile_w}:-1",
-                str(frame_png),
-            ])
-            if not frame_png.exists():
+            dur = _probe_dur(sc_path)
+            stamps = [
+                ("Start", min(0.35, dur * 0.15)),
+                ("Mid", dur * 0.50),
+                ("End", max(0.1, dur - 0.35)),
+            ]
+            for tag, ts in stamps:
+                frame_png = tmp_dir / f"tile_{idx:02d}_{tag}.png"
                 run_ffmpeg([
-                    "-i", str(sc_path),
+                    "-ss", f"{ts:.3f}", "-i", str(sc_path),
                     "-vframes", "1", "-vf", f"scale={tile_w}:-1",
                     str(frame_png),
                 ])
-            im = Image.open(frame_png).convert("RGB")
-            draw = ImageDraw.Draw(im)
-            label = f"Scene {idx}"
-            draw.rectangle([8, 8, 8 + len(label) * 9 + 16, 34], fill=(10, 15, 25))
-            draw.text((16, 14), label, fill=(248, 250, 252))
-            tiles.append(im)
+                if not frame_png.exists():
+                    run_ffmpeg([
+                        "-i", str(sc_path),
+                        "-vframes", "1", "-vf", f"scale={tile_w}:-1",
+                        str(frame_png),
+                    ])
+                im = Image.open(frame_png).convert("RGB")
+                draw = ImageDraw.Draw(im)
+                label = f"S{idx} {tag}"
+                draw.rectangle([8, 8, 8 + len(label) * 8 + 14, 32], fill=(10, 15, 25))
+                draw.text((15, 13), label, fill=(248, 250, 252))
+                tiles.append(im)
 
     tile_h = max(im.height for im in tiles)
-    gap = 12
+    gap = 10
     sheet_w = cols * tile_w + (cols + 1) * gap
     sheet_h = rows * tile_h + (rows + 1) * gap
     sheet = Image.new("RGB", (sheet_w, sheet_h), (15, 23, 42))
@@ -247,6 +286,18 @@ def cmd_boiling_title(args: argparse.Namespace) -> int:
     return 0
 
 
+def _probe_dur(mp4_path: Path) -> float:
+    try:
+        raw = subprocess.check_output(
+            [FFPROBE, "-v", "error", "-show_entries", "format=duration", "-of", "default=noprint_wrappers=1:nokey=1", str(mp4_path)],
+            text=True,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        ).strip()
+        return max(0.5, float(raw))
+    except Exception:
+        return 2.0
+
+
 def cmd_contact_sheet(args: argparse.Namespace) -> int:
     out_path = Path(args.output)
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -255,34 +306,41 @@ def cmd_contact_sheet(args: argparse.Namespace) -> int:
         raise ValueError("No valid scene MP4s provided for contact sheet.")
 
     tile_w = args.tile_width
-    cols = min(args.cols, len(scenes))
-    rows = (len(scenes) + cols - 1) // cols
+    cols = 3  # Start, Mid, End per scene row
+    rows = len(scenes)
 
     tiles: list[Image.Image] = []
     with tempfile.TemporaryDirectory() as tmp:
         tmp_dir = Path(tmp)
         for idx, sc_path in enumerate(scenes, start=1):
-            frame_png = tmp_dir / f"tile_{idx:02d}.png"
-            run_ffmpeg([
-                "-sseof", "-1.2", "-i", str(sc_path),
-                "-vframes", "1", "-vf", f"scale={tile_w}:-1",
-                str(frame_png),
-            ])
-            if not frame_png.exists():
+            dur = _probe_dur(sc_path)
+            stamps = [
+                ("Start", min(0.35, dur * 0.15)),
+                ("Mid", dur * 0.50),
+                ("End", max(0.1, dur - 0.35)),
+            ]
+            for tag, ts in stamps:
+                frame_png = tmp_dir / f"tile_{idx:02d}_{tag}.png"
                 run_ffmpeg([
-                    "-i", str(sc_path),
+                    "-ss", f"{ts:.3f}", "-i", str(sc_path),
                     "-vframes", "1", "-vf", f"scale={tile_w}:-1",
                     str(frame_png),
                 ])
-            im = Image.open(frame_png).convert("RGB")
-            draw = ImageDraw.Draw(im)
-            label = f"Scene {idx}"
-            draw.rectangle([8, 8, 8 + len(label) * 9 + 16, 34], fill=(10, 15, 25))
-            draw.text((16, 14), label, fill=(248, 250, 252))
-            tiles.append(im)
+                if not frame_png.exists():
+                    run_ffmpeg([
+                        "-i", str(sc_path),
+                        "-vframes", "1", "-vf", f"scale={tile_w}:-1",
+                        str(frame_png),
+                    ])
+                im = Image.open(frame_png).convert("RGB")
+                draw = ImageDraw.Draw(im)
+                label = f"S{idx} {tag}"
+                draw.rectangle([8, 8, 8 + len(label) * 8 + 14, 32], fill=(10, 15, 25))
+                draw.text((15, 13), label, fill=(248, 250, 252))
+                tiles.append(im)
 
     tile_h = max(im.height for im in tiles)
-    gap = 12
+    gap = 10
     sheet_w = cols * tile_w + (cols + 1) * gap
     sheet_h = rows * tile_h + (rows + 1) * gap
     sheet = Image.new("RGB", (sheet_w, sheet_h), (15, 23, 42))

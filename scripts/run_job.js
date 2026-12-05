@@ -25,6 +25,7 @@ const TTS_EDGE_PY = path.join(__dirname, 'tts_edge.py');
 const NORMALIZER_PY = path.join(__dirname, 'text_normalizer.py');
 const ALIGN_BATCH_PY = path.join(__dirname, 'align_batch.py');
 const AUDIO_MIX_PY = path.join(__dirname, 'audio_mix.py');
+const QA_VIDEO_PY = path.join(__dirname, 'qa_video.py');
 const GEN_IMAGE_PY = path.join(__dirname, 'media', 'generate_image.py');
 const GEN_VIDEO_PY = path.join(__dirname, 'media', 'generate_video.py');
 const GEN_MUSIC_PY = path.join(__dirname, 'media', 'generate_music.py');
@@ -77,6 +78,59 @@ function writeStatus(jobDir, patch) {
   return next;
 }
 
+function computeVoiceEnergy(wavPath, fps, frames) {
+  const out = new Float32Array(frames);
+  try {
+    const buf = fs.readFileSync(wavPath);
+    if (buf.toString('ascii', 0, 4) !== 'RIFF') return out;
+    let offset = 12;
+    let sampleRate = 22050;
+    let channels = 1;
+    let dataStart = -1;
+    let dataSize = 0;
+    while (offset + 8 <= buf.length) {
+      const id = buf.toString('ascii', offset, offset + 4);
+      const sz = buf.readUInt32LE(offset + 4);
+      if (id === 'fmt ' && offset + 24 <= buf.length) {
+        channels = buf.readUInt16LE(offset + 10);
+        sampleRate = buf.readUInt32LE(offset + 12);
+      } else if (id === 'data') {
+        dataStart = offset + 8;
+        dataSize = Math.min(sz, buf.length - dataStart);
+        break;
+      }
+      offset += 8 + sz + (sz % 2);
+    }
+    if (dataStart < 0 || dataSize <= 0) return out;
+    const totalSamples = Math.floor(dataSize / (2 * channels));
+    const samplesPerFrame = Math.max(1, Math.floor(sampleRate / fps));
+    let maxRms = 1e-4;
+    const rawRms = new Float32Array(frames);
+    for (let f = 0; f < frames; f++) {
+      const s0 = f * samplesPerFrame;
+      if (s0 >= totalSamples) break;
+      const s1 = Math.min(totalSamples, s0 + samplesPerFrame);
+      let sumSq = 0;
+      let cnt = 0;
+      for (let i = s0; i < s1; i++) {
+        const sample = buf.readInt16LE(dataStart + i * 2 * channels) / 32768.0;
+        sumSq += sample * sample;
+        cnt++;
+      }
+      const rms = cnt ? Math.sqrt(sumSq / cnt) : 0;
+      rawRms[f] = rms;
+      if (rms > maxRms) maxRms = rms;
+    }
+    let prev = 0;
+    for (let f = 0; f < frames; f++) {
+      const norm = Math.min(1, rawRms[f] / (maxRms * 0.72));
+      prev = norm > prev ? prev * 0.4 + norm * 0.6 : prev * 0.72 + norm * 0.28;
+      out[f] = Math.round(prev * 1000) / 1000;
+    }
+  } catch (_) {}
+  return out;
+}
+
 async function renderCanvasSceneSkia(jobDir, item, LW, LH, PW, PH, scale, fps, profile) {
   const { sid, sc, words, dur, wavPath } = item;
   const outMp4 = path.join(jobDir, `scene_${sid}.mp4`);
@@ -87,24 +141,26 @@ async function renderCanvasSceneSkia(jobDir, item, LW, LH, PW, PH, scale, fps, p
   const sceneFn = compileScene(sc.javascript_function);
   const canvas = createCanvas(PW, PH);
   const ctx = canvas.getContext('2d');
+  const voiceEnergy = computeVoiceEnergy(wavPath, fps, frames);
 
   const sfxEvents = [];
   const sfxCollector = (name, time, gain = 1, pitch = 1) => {
     sfxEvents.push({ name, time, gain, pitch });
   };
 
-  const renderFrame = (t, collectSfx) => {
+  const renderFrame = (frameIdx, t, collectSfx) => {
     ctx.setTransform(1, 0, 0, 1, 0, 0);
     ctx.clearRect(0, 0, PW, PH);
     ctx.save();
     ctx.scale(scale, scale);
-    const sArg = createSceneArg(t, dur, words, LW, LH, collectSfx ? sfxCollector : null);
+    const vLvl = voiceEnergy[frameIdx] || 0;
+    const sArg = createSceneArg(t, dur, words, LW, LH, collectSfx ? sfxCollector : null, vLvl);
     sceneFn(sArg, ctx);
     ctx.restore();
     return canvas.data();
   };
 
-  const buf0 = renderFrame(0, true);
+  const buf0 = renderFrame(0, 0, true);
   let sceneAudio = wavPath;
   if (sfxEvents.length > 0) {
     const sfxJson = path.join(jobDir, `scene_${sid}_sfx.json`);
@@ -134,7 +190,7 @@ async function renderCanvasSceneSkia(jobDir, item, LW, LH, PW, PH, scale, fps, p
   }
 
   for (let i = 1; i < frames; i++) {
-    const buf = renderFrame(i / fps, false);
+    const buf = renderFrame(i, i / fps, false);
     if (!ff.stdin.write(buf)) {
       await new Promise(r => ff.stdin.once('drain', r));
     }
@@ -1044,10 +1100,19 @@ function runQc(mp4Path, expectedW, expectedH, expectedFps) {
 
   let bgmPath = project.style && project.style.bgm_path;
   const bgmPreset = project.style && project.style.bgm_preset;
-  if (!bgmPath && bgmPreset && bgmPreset !== 'none') {
+  const hasSceneMoods = sceneOutputs.some(item => item.sc.bgm_mood && item.sc.bgm_mood !== 'none');
+  if (!bgmPath && (hasSceneMoods || (bgmPreset && bgmPreset !== 'none'))) {
     bgmPath = path.join(jobDir, 'bgm_preset.wav');
     const totalDur = Math.max(4, globalOffset);
-    execFileSync(PYTHON, [AUDIO_MIX_PY, 'synth-bgm', bgmPreset, String(totalDur), bgmPath], { stdio: 'pipe', windowsHide: true });
+    const defaultMood = (bgmPreset && bgmPreset !== 'none') ? bgmPreset : 'explainer';
+    const timeline = sceneOutputs.map(item => ({
+      start: item.sc.start_global_seconds || 0,
+      end: (item.sc.start_global_seconds || 0) + item.dur,
+      mood: (item.sc.bgm_mood && item.sc.bgm_mood !== 'none') ? item.sc.bgm_mood : defaultMood
+    }));
+    const tlPath = path.join(jobDir, 'bgm_timeline.json');
+    fs.writeFileSync(tlPath, JSON.stringify(timeline, null, 2), 'utf8');
+    execFileSync(PYTHON, [AUDIO_MIX_PY, 'synth-bgm-timeline', tlPath, String(totalDur), bgmPath], { stdio: 'pipe', windowsHide: true });
   } else if (!bgmPath && project.style && project.style.bgm_prompt) {
     bgmPath = path.join(jobDir, 'bgm.mp3');
     execFileSync(PYTHON, [GEN_MUSIC_PY, project.style.bgm_prompt, '-o', bgmPath], { stdio: 'pipe', windowsHide: true });
@@ -1071,8 +1136,27 @@ function runQc(mp4Path, expectedW, expectedH, expectedFps) {
     fs.copyFileSync(mixedMp4, jobMp4);
   }
 
-  writeStatus(jobDir, { state: 'qc', progress: 'Running FFprobe quality checks' });
+  writeStatus(jobDir, { state: 'qc', progress: 'Running FFprobe & visual frame QA checks' });
   const qcReport = runQc(jobMp4, PW, PH, fps);
+  try {
+    const cuts = [];
+    const xfadeWindows = [];
+    let accF = 0;
+    const tdFrames = transition !== 'none' ? Math.round(transDur * fps) : 0;
+    for (let i = 0; i < sceneOutputs.length - 1; i++) {
+      const fLen = Math.round(sceneOutputs[i].dur * fps);
+      accF += fLen - tdFrames;
+      cuts.push(accF);
+      if (tdFrames > 0) xfadeWindows.push([Math.max(0, accF - 2), accF + tdFrames + 2]);
+    }
+    const cutsJson = path.join(jobDir, 'cuts_qa.json');
+    const visualQaJson = path.join(jobDir, 'visual_qa.json');
+    fs.writeFileSync(cutsJson, JSON.stringify({ cuts, xfade_windows: xfadeWindows }), 'utf8');
+    execFileSync(PYTHON, [QA_VIDEO_PY, jobMp4, visualQaJson, '--cuts-json', cutsJson], { stdio: 'pipe', windowsHide: true });
+    if (fs.existsSync(visualQaJson)) {
+      qcReport.visual_qa = JSON.parse(fs.readFileSync(visualQaJson, 'utf8'));
+    }
+  } catch (_) {}
   const qcPath = path.join(jobDir, 'qc-report.json');
   fs.writeFileSync(qcPath, JSON.stringify(qcReport, null, 2), 'utf8');
 

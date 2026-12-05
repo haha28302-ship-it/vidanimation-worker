@@ -26,6 +26,14 @@ function registerStudioFonts() {
     const lower = file.toLowerCase();
     if (lower.includes('mono')) {
       GlobalFonts.registerFromPath(full, 'StudioMono');
+    } else if (lower.includes('baloo2')) {
+      GlobalFonts.registerFromPath(full, 'Baloo2');
+    } else if (lower.includes('bungee')) {
+      GlobalFonts.registerFromPath(full, 'Bungee');
+    } else if (lower.includes('fredoka')) {
+      GlobalFonts.registerFromPath(full, 'Fredoka');
+    } else if (lower.includes('nunito')) {
+      GlobalFonts.registerFromPath(full, 'Nunito');
     } else {
       GlobalFonts.registerFromPath(full, 'StudioSans');
       GlobalFonts.registerFromPath(full, 'Segoe UI');
@@ -333,17 +341,54 @@ function drawSubtitle(ctx, s, opts = {}) {
   ctx.restore();
 }
 
-function createSceneArg(t, dur, words, lw, lh, sfxCollector) {
+function createSceneArg(t, dur, words, lw, lh, sfxCollector, voiceLevel = 0) {
+  const randFn = (i) => {
+    const x = Math.sin(i * 127.1 + 311.7) * 43758.5453;
+    return x - Math.floor(x);
+  };
+  const cam = {
+    apply: (ctx, opts = {}) => {
+      const zoom = opts.zoom !== undefined ? opts.zoom : 1;
+      const x = opts.x || 0;
+      const y = opts.y || 0;
+      const roll = opts.roll || 0;
+      const shakeAmt = opts.shake || 0;
+      const sx = shakeAmt ? (randFn(Math.floor(t * 30) * 7 + 1) - 0.5) * 2 * shakeAmt : 0;
+      const sy = shakeAmt ? (randFn(Math.floor(t * 30) * 7 + 2) - 0.5) * 2 * shakeAmt : 0;
+      ctx.translate(lw / 2 + sx, lh / 2 + sy);
+      if (roll) ctx.rotate(roll);
+      if (zoom !== 1) ctx.scale(zoom, zoom);
+      ctx.translate(-lw / 2 - x, -lh / 2 - y);
+    },
+    push: (fromZoom, toZoom, progress) => lerp(fromZoom, toZoom, outCubic(progress)),
+    pull: (fromZoom, toZoom, progress) => lerp(fromZoom, toZoom, outCubic(progress)),
+    punch: (curT, atTime, strength = 0.14, pDur = 0.42) => {
+      const dt = curT - atTime;
+      if (dt < 0 || dt > pDur) return 1;
+      const u = dt / pDur;
+      return 1 + strength * Math.sin(u * Math.PI) * Math.exp(-u * 3.2);
+    },
+    shake: (curT, atTime, intensity = 10, sDur = 0.5) => {
+      const dt = curT - atTime;
+      if (dt < 0 || dt > sDur) return { dx: 0, dy: 0 };
+      const decay = (1 - dt / sDur) * intensity;
+      const f = Math.floor(curT * 30);
+      return {
+        dx: (randFn(f * 13 + 3) - 0.5) * 2 * decay,
+        dy: (randFn(f * 13 + 5) - 0.5) * 2 * decay
+      };
+    },
+    dutch: (deg, progress = 1) => (deg * Math.PI / 180) * clamp(progress, 0, 1)
+  };
+
   const s = {
     t,
     dur,
     w: lw,
     h: lh,
     p: Math.min(1, dur > 0 ? t / dur : 1),
-    rand: (i) => {
-      const x = Math.sin(i * 127.1 + 311.7) * 43758.5453;
-      return x - Math.floor(x);
-    },
+    voiceLevel: clamp(Number(voiceLevel) || 0, 0, 1),
+    rand: randFn,
     caption: {
       text: words.map(w => w.text).join(' '),
       words,
@@ -353,6 +398,7 @@ function createSceneArg(t, dur, words, lw, lh, sfxCollector) {
     sfx: (name, time, gain = 1, pitch = 1) => {
       if (sfxCollector) sfxCollector(name, time, gain, pitch);
     },
+    cam,
     ease: {
       clamp,
       lerp,
