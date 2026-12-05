@@ -30,6 +30,41 @@ const GEN_VIDEO_PY = path.join(__dirname, 'media', 'generate_video.py');
 const GEN_MUSIC_PY = path.join(__dirname, 'media', 'generate_music.py');
 const POSTPROCESS_PY = path.join(__dirname, 'media', 'postprocess.py');
 const CHROME = process.env.CHROME_PATH || 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe';
+const THREE_BUILD_DIR = path.join(ROOT, 'node_modules', 'three', 'build');
+const FONTS_DIR = path.join(ROOT, 'assets', 'fonts');
+
+function resolveChromePath() {
+  const candidates = [
+    process.env.CHROME_PATH,
+    'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
+    'C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe',
+    '/usr/bin/google-chrome',
+    '/usr/bin/google-chrome-stable',
+    '/usr/bin/chromium',
+    '/usr/bin/chromium-browser'
+  ].filter(Boolean);
+  for (const p of candidates) {
+    if (fs.existsSync(p)) return p;
+  }
+  return CHROME;
+}
+
+function buildFontFaceCss() {
+  if (!fs.existsSync(FONTS_DIR)) return '';
+  const rules = [];
+  for (const file of fs.readdirSync(FONTS_DIR)) {
+    if (!/\.(ttf|otf)$/i.test(file)) continue;
+    const full = path.join(FONTS_DIR, file);
+    if (fs.statSync(full).size < 1000) continue;
+    const b64 = fs.readFileSync(full).toString('base64');
+    const lower = file.toLowerCase();
+    const families = lower.includes('mono') ? ['StudioMono'] : ['StudioSans', 'Segoe UI', 'Arial'];
+    for (const fam of families) {
+      rules.push(`@font-face { font-family: "${fam}"; src: url(data:font/ttf;base64,${b64}) format("truetype"); font-weight: 100 900; font-style: normal; }`);
+    }
+  }
+  return rules.join('\n');
+}
 const FFMPEG = process.env.FFMPEG_PATH || 'ffmpeg';
 const FFPROBE = process.env.FFPROBE_PATH || 'ffprobe';
 const FINAL_DIR = process.env.FINAL_OUTPUT_DIR || 'D:\\AG\\05_Output\\vidanimation\\Final';
@@ -194,6 +229,438 @@ async function renderCanvasSceneChrome(browser, jobDir, item, LW, LH, PW, PH, sc
         window.__scene(window.__mk(t), ctx);
         ctx.restore();
         return document.getElementById('c').toDataURL('image/png').split(',')[1];
+      }, i / fps, PW, PH, scale);
+      if (!ff.stdin.write(Buffer.from(b64, 'base64'))) {
+        await new Promise(r => ff.stdin.once('drain', r));
+      }
+    }
+    ff.stdin.end();
+    const code = await new Promise(r => ff.on('close', r));
+    if (code !== 0) throw new Error(`FFmpeg failed (${code}): ${ffErr.slice(-500)}`);
+    return outMp4;
+  } finally {
+    await page.close();
+  }
+}
+
+async function renderThreeDScene(browser, jobDir, item, LW, LH, PW, PH, scale, fps, profile) {
+  const { sid, sc, words, dur, wavPath } = item;
+  const outMp4 = path.join(jobDir, `scene_${sid}.mp4`);
+  const frames = Math.ceil(dur * fps);
+  if (frames > fps * 120) throw new Error(`Scene ${sid} exceeds max frames (${frames})`);
+  if (!fs.existsSync(path.join(THREE_BUILD_DIR, 'three.module.js'))) {
+    throw new Error('Three.js is not installed in node_modules/three/build');
+  }
+
+  const page = await browser.newPage();
+  try {
+    await page.setRequestInterception(true);
+    const fontCss = buildFontFaceCss();
+    const htmlDoc = `<!doctype html><html><head><style>
+      ${fontCss}
+      body { margin: 0; overflow: hidden; background: #000; }
+    </style></head><body>
+      <canvas id="gl" width="${PW}" height="${PH}" style="display:none"></canvas>
+      <canvas id="hud" width="${PW}" height="${PH}" style="display:none"></canvas>
+      <canvas id="out" width="${PW}" height="${PH}"></canvas>
+      <script type="module">
+        import * as THREE from 'https://vidanimation.local/three/three.module.js';
+        window.__THREE = THREE;
+        window.__threeReady = true;
+      </script>
+    </body></html>`;
+
+    page.on('request', r => {
+      const url = r.url();
+      if (url === 'https://vidanimation.local/index.html') {
+        return r.respond({
+          status: 200,
+          contentType: 'text/html; charset=utf-8',
+          body: htmlDoc
+        });
+      }
+      if (url.startsWith('data:') || url === 'about:blank') return r.continue();
+      if (url.startsWith('https://vidanimation.local/three/')) {
+        const fname = url.slice('https://vidanimation.local/three/'.length).split('?')[0];
+        if (/^[a-zA-Z0-9._-]+\.js$/.test(fname)) {
+          const filePath = path.join(THREE_BUILD_DIR, fname);
+          if (fs.existsSync(filePath)) {
+            return r.respond({
+              status: 200,
+              headers: { 'Access-Control-Allow-Origin': '*' },
+              contentType: 'application/javascript; charset=utf-8',
+              body: fs.readFileSync(filePath)
+            });
+          }
+        }
+      }
+      return r.abort();
+    });
+
+    await page.setViewport({ width: PW, height: PH, deviceScaleFactor: 1 });
+    await page.goto('https://vidanimation.local/index.html', { waitUntil: 'domcontentloaded' });
+
+    await page.waitForFunction(() => window.__threeReady === true, { timeout: 15000 });
+    await page.evaluate(() => document.fonts.ready);
+
+    await page.evaluate((code, wordsArg, durArg, lwArg, lhArg, pwArg, phArg, scScale) => {
+      const THREE = window.__THREE;
+      const glCanvas = document.getElementById('gl');
+      const hudCanvas = document.getElementById('hud');
+      const outCanvas = document.getElementById('out');
+      const hudCtx = hudCanvas.getContext('2d');
+      const outCtx = outCanvas.getContext('2d');
+
+      const renderer = new THREE.WebGLRenderer({ canvas: glCanvas, antialias: true, alpha: false, preserveDrawingBuffer: true });
+      renderer.setSize(pwArg, phArg, false);
+      renderer.shadowMap.enabled = true;
+      renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+      renderer.outputColorSpace = THREE.SRGBColorSpace;
+      renderer.toneMapping = THREE.ACESFilmicToneMapping;
+      renderer.toneMappingExposure = 1.05;
+
+      const scene = new THREE.Scene();
+      const camera = new THREE.PerspectiveCamera(45, lwArg / lhArg, 0.1, 200);
+      camera.position.set(0, 2, 6);
+
+      const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+      const lerp = (a, b, t) => a + (b - a) * t;
+      const inCubic = (x) => { const u = clamp(x, 0, 1); return u * u * u; };
+      const outCubic = (x) => { const u = clamp(x, 0, 1); return 1 - Math.pow(1 - u, 3); };
+      const inOutCubic = (x) => { const u = clamp(x, 0, 1); return u < 0.5 ? 4 * u * u * u : 1 - Math.pow(-2 * u + 2, 3) / 2; };
+      const outBack = (x) => { const u = clamp(x, 0, 1); const c1 = 1.70158; const c3 = c1 + 1; return 1 + c3 * Math.pow(u - 1, 3) + c1 * Math.pow(u - 1, 2); };
+      const smoothstep = (e0, e1, x) => { const t = clamp((x - e0) / (e1 - e0 || 1), 0, 1); return t * t * (3 - 2 * t); };
+
+      const rrect = (ctx, x, y, w, h, r) => {
+        const rr = Math.max(0, Math.min(r, w / 2, h / 2));
+        ctx.beginPath();
+        ctx.moveTo(x + rr, y);
+        ctx.arcTo(x + w, y, x + w, y + h, rr);
+        ctx.arcTo(x + w, y + h, x, y + h, rr);
+        ctx.arcTo(x, y + h, x, y, rr);
+        ctx.arcTo(x, y, x + w, y, rr);
+        ctx.closePath();
+      };
+      const fitFont = (ctx, text, weight, baseSize, maxW, family) => {
+        const fam = family || 'StudioSans';
+        let sz = baseSize;
+        ctx.font = `${weight} ${sz}px "${fam}", sans-serif`;
+        while (sz > 12 && ctx.measureText(text).width > maxW) {
+          sz -= 1;
+          ctx.font = `${weight} ${sz}px "${fam}", sans-serif`;
+        }
+        return sz;
+      };
+      const drawPill = (ctx, text, cx, cy, opts = {}) => {
+        const size = opts.size || 20;
+        const weight = opts.weight || 800;
+        const padX = opts.padX !== undefined ? opts.padX : 24;
+        const padY = opts.padY !== undefined ? opts.padY : 10;
+        const radius = opts.radius !== undefined ? opts.radius : -1;
+        const fill = opts.fill || 'rgba(56, 189, 248, 0.18)';
+        const stroke = opts.stroke || 'rgba(56, 189, 248, 0.72)';
+        const lineWidth = opts.lineWidth !== undefined ? opts.lineWidth : 2;
+        const color = opts.color || '#F8FAFC';
+        const maxWidth = opts.maxWidth || 620;
+        const family = opts.family || 'StudioSans';
+        ctx.save();
+        const sz = fitFont(ctx, text, weight, size, maxWidth - padX * 2, family);
+        const tw = ctx.measureText(text).width;
+        const bw = Math.ceil(tw + padX * 2);
+        const bh = Math.ceil(sz * 1.2 + padY * 2);
+        const rr = radius < 0 ? bh / 2 : radius;
+        rrect(ctx, cx - bw / 2, cy - bh / 2, bw, bh, rr);
+        ctx.fillStyle = fill;
+        ctx.fill();
+        if (stroke && lineWidth > 0) {
+          ctx.strokeStyle = stroke;
+          ctx.lineWidth = lineWidth;
+          ctx.stroke();
+        }
+        ctx.fillStyle = color;
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(text, cx, cy + 1);
+        ctx.restore();
+        return { w: bw, h: bh };
+      };
+      const drawCard = (ctx, lines, cx, cy, opts = {}) => {
+        const padX = opts.padX !== undefined ? opts.padX : 28;
+        const padY = opts.padY !== undefined ? opts.padY : 16;
+        const gap = opts.gap !== undefined ? opts.gap : 6;
+        const radius = opts.radius !== undefined ? opts.radius : 18;
+        const fill = opts.fill || 'rgba(15, 23, 42, 0.92)';
+        const stroke = opts.stroke || '#38BDF8';
+        const lineWidth = opts.lineWidth !== undefined ? opts.lineWidth : 2;
+        const maxWidth = opts.maxWidth || 620;
+        const family = opts.family || 'StudioSans';
+        ctx.save();
+        const limitW = maxWidth - padX * 2;
+        const metrics = [];
+        let maxW = 0, totalH = 0;
+        for (let i = 0; i < lines.length; i++) {
+          const ln = typeof lines[i] === 'string' ? { text: lines[i] } : lines[i];
+          const weight = ln.weight || 700;
+          const baseSz = ln.size || 22;
+          const sz = fitFont(ctx, ln.text, weight, baseSz, limitW, family);
+          const tw = ctx.measureText(ln.text).width;
+          const lh = Math.ceil(sz * 1.24);
+          if (tw > maxW) maxW = tw;
+          totalH += lh + (i > 0 ? gap : 0);
+          metrics.push({ text: ln.text, sz, weight, color: ln.color || '#F8FAFC', lh });
+        }
+        const bw = Math.ceil(maxW + padX * 2);
+        const bh = Math.ceil(totalH + padY * 2);
+        rrect(ctx, cx - bw / 2, cy - bh / 2, bw, bh, radius);
+        ctx.fillStyle = fill;
+        ctx.fill();
+        if (stroke && lineWidth > 0) {
+          ctx.strokeStyle = stroke;
+          ctx.lineWidth = lineWidth;
+          ctx.stroke();
+        }
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        let curY = cy - bh / 2 + padY;
+        for (const m of metrics) {
+          ctx.font = `${m.weight} ${m.sz}px "${family}", sans-serif`;
+          ctx.fillStyle = m.color;
+          ctx.fillText(m.text, cx, curY + m.lh / 2);
+          curY += m.lh + gap;
+        }
+        ctx.restore();
+        return { w: bw, h: bh };
+      };
+      const drawSubtitle = (ctx, sObj, opts = {}) => {
+        const wList = (sObj.caption && sObj.caption.words) ? sObj.caption.words : [];
+        if (!wList.length) return;
+        const W = sObj.w || 720, H = sObj.h || 1280;
+        const isLandscape = W > H;
+        const fontSize = opts.size || (isLandscape ? 36 : 40);
+        const maxW = opts.maxWidth || (isLandscape ? Math.round(W * 0.72) : Math.round(W * 0.80));
+        const yCenter = opts.y !== undefined ? opts.y : (isLandscape ? H - 108 : H - 230);
+        const bgFill = opts.bgFill || 'rgba(6, 14, 25, 0.90)';
+        const borderStroke = opts.borderStroke || 'rgba(56, 189, 248, 0.65)';
+        const accentColor = opts.accentColor || '#FACC15';
+        const textColor = opts.textColor || '#F8FAFC';
+        const highlightBg = opts.highlightBg || 'rgba(250, 204, 21, 0.22)';
+        const family = opts.family || 'StudioSans';
+        ctx.save();
+        ctx.font = `800 ${fontSize}px "${family}", sans-serif`;
+        ctx.textBaseline = 'middle';
+        ctx.textAlign = 'left';
+        const spaceW = ctx.measureText(' ').width;
+        const pages = [];
+        let curLines = [[]], curW = 0;
+        for (let i = 0; i < wList.length; i++) {
+          const ww = ctx.measureText(wList[i].text).width;
+          const needed = curLines[curLines.length - 1].length === 0 ? ww : curW + spaceW + ww;
+          if (needed <= maxW) { curLines[curLines.length - 1].push({ w: wList[i], width: ww, idx: i }); curW = needed; }
+          else if (curLines.length < 2) { curLines.push([{ w: wList[i], width: ww, idx: i }]); curW = ww; }
+          else { pages.push(curLines); curLines = [[{ w: wList[i], width: ww, idx: i }]]; curW = ww; }
+        }
+        if (curLines[0].length > 0) pages.push(curLines);
+        let activeIdx = -1;
+        for (let j = 0; j < wList.length; j++) { if (sObj.t >= wList[j].at) activeIdx = j; }
+        if (activeIdx < 0) { ctx.restore(); return; }
+        let page = pages[0];
+        for (const pg of pages) {
+          const fI = pg[0][0].idx, lastLine = pg[pg.length - 1], lI = lastLine[lastLine.length - 1].idx;
+          if (activeIdx >= fI && activeIdx <= lI) { page = pg; break; }
+        }
+        const visLines = [];
+        for (const line of page) { const lineVis = line.filter(it => sObj.t >= it.w.at); if (lineVis.length > 0) visLines.push(lineVis); }
+        if (!visLines.length) { ctx.restore(); return; }
+        const lineH = Math.round(fontSize * 1.32), padX = 24, padY = 14;
+        let visMaxW = 0;
+        const lineWidths = visLines.map(ln => {
+          const lw = ln.reduce((acc, it, idx) => acc + it.width + (idx > 0 ? spaceW : 0), 0);
+          if (lw > visMaxW) visMaxW = lw;
+          return lw;
+        });
+        const boxW = Math.ceil(Math.max(visMaxW + padX * 2, 120));
+        const boxH = Math.ceil(visLines.length * lineH + padY * 2);
+        const boxX = (W - boxW) / 2, boxY = yCenter - boxH / 2;
+        rrect(ctx, boxX, boxY, boxW, boxH, 18);
+        ctx.fillStyle = bgFill; ctx.fill();
+        ctx.strokeStyle = borderStroke; ctx.lineWidth = 2; ctx.stroke();
+        for (let l = 0; l < visLines.length; l++) {
+          const ln = visLines[l];
+          let x = W / 2 - lineWidths[l] / 2;
+          const y = boxY + padY + l * lineH + lineH / 2;
+          for (const it of ln) {
+            const isCur = it.idx === activeIdx && sObj.t <= it.w.end + 0.25;
+            const popAge = Math.max(0, sObj.t - it.w.at);
+            const wordScale = isCur ? (1.0 + 0.06 * Math.exp(-popAge * 10)) : 1.0;
+            ctx.save();
+            ctx.translate(x + it.width / 2, y);
+            ctx.scale(wordScale, wordScale);
+            if (isCur || it.w.key) {
+              rrect(ctx, -it.width / 2 - 6, -fontSize * 0.52, it.width + 12, fontSize * 1.04, 8);
+              ctx.fillStyle = highlightBg; ctx.fill();
+            }
+            ctx.lineWidth = 4.5; ctx.strokeStyle = 'rgba(4, 9, 16, 0.95)'; ctx.textAlign = 'center';
+            ctx.strokeText(it.w.text, 0, 0);
+            ctx.fillStyle = (isCur || it.w.key) ? accentColor : textColor;
+            ctx.fillText(it.w.text, 0, 0);
+            ctx.restore();
+            x += it.width + spaceW;
+          }
+        }
+        ctx.restore();
+      };
+
+      const makeSprite = (pxW, pxH, worldW, worldH, drawFn, opts = {}) => {
+        const c = document.createElement('canvas');
+        c.width = pxW;
+        c.height = pxH;
+        const c2d = c.getContext('2d');
+        if (typeof drawFn === 'function') drawFn(c2d, pxW, pxH);
+        const tex = new THREE.CanvasTexture(c);
+        tex.colorSpace = THREE.SRGBColorSpace;
+        tex.needsUpdate = true;
+        const alphaTest = opts.alphaTest !== undefined ? opts.alphaTest : 0.45;
+        const mat = new THREE.MeshBasicMaterial({
+          map: tex,
+          transparent: true,
+          alphaTest,
+          side: THREE.DoubleSide
+        });
+        const geo = new THREE.PlaneGeometry(worldW, worldH);
+        const mesh = new THREE.Mesh(geo, mat);
+        mesh.castShadow = opts.castShadow !== false;
+        mesh.receiveShadow = false;
+        mesh.customDepthMaterial = new THREE.MeshDepthMaterial({
+          depthPacking: THREE.RGBADepthPacking,
+          map: tex,
+          alphaTest
+        });
+        mesh.userData.__spriteCanvas = c;
+        mesh.userData.__spriteCtx = c2d;
+        mesh.userData.__spriteTex = tex;
+        return mesh;
+      };
+
+      const updateSprite = (mesh, drawFn) => {
+        const c = mesh && mesh.userData && mesh.userData.__spriteCanvas;
+        const c2d = mesh && mesh.userData && mesh.userData.__spriteCtx;
+        const tex = mesh && mesh.userData && mesh.userData.__spriteTex;
+        if (!c || !c2d || !tex) return;
+        c2d.clearRect(0, 0, c.width, c.height);
+        if (typeof drawFn === 'function') drawFn(c2d, c.width, c.height);
+        tex.needsUpdate = true;
+      };
+
+      window.__scene = new Function('return (' + code + ')')();
+      window.__sfxEvents = [];
+      window.__collecting = true;
+      window.__renderer = renderer;
+      window.__threeScene = scene;
+      window.__camera = camera;
+      window.__hudCtx = hudCtx;
+      window.__outCtx = outCtx;
+      window.__glCanvas = glCanvas;
+      window.__hudCanvas = hudCanvas;
+      window.__outCanvas = outCanvas;
+      window.__api = {
+        THREE,
+        scene,
+        camera,
+        renderer,
+        hud: hudCtx,
+        state: {},
+        width: pwArg,
+        height: phArg,
+        lw: lwArg,
+        lh: lhArg,
+        scale: scScale,
+        makeSprite,
+        updateSprite
+      };
+      window.__mk = (t) => {
+        const sObj = {
+          t,
+          dur: durArg,
+          w: lwArg,
+          h: lhArg,
+          p: Math.min(1, durArg > 0 ? t / durArg : 1),
+          rand: (i) => { const x = Math.sin(i * 127.1 + 311.7) * 43758.5453; return x - Math.floor(x); },
+          caption: { text: wordsArg.map(w => w.text).join(' '), words: wordsArg, size: 42, maxWidth: Math.round(lwArg * 0.80) },
+          sfx: (name, time, gain = 1, pitch = 1) => {
+            if (window.__collecting) window.__sfxEvents.push({ name, time, gain, pitch });
+          },
+          ease: { clamp, lerp, inCubic, outCubic, inOutCubic, outBack, smoothstep },
+          ui: {
+            rrect,
+            fitFont,
+            drawPill,
+            drawCard,
+            drawSubtitle: (ctx, opts) => drawSubtitle(ctx, sObj, opts)
+          }
+        };
+        return sObj;
+      };
+    }, sc.javascript_function, words, dur, LW, LH, PW, PH, scale);
+
+    const isPreview = profile === 'preview';
+    const ffPreset = isPreview ? 'ultrafast' : 'medium';
+    const ffCrf = isPreview ? '25' : '18';
+
+    const frame0 = await page.evaluate((pw, ph, scScale) => {
+      window.__collecting = true;
+      const hudCtx = window.__hudCtx;
+      hudCtx.setTransform(1, 0, 0, 1, 0, 0);
+      hudCtx.clearRect(0, 0, pw, ph);
+      hudCtx.save();
+      hudCtx.scale(scScale, scScale);
+      window.__scene(window.__mk(0), window.__api);
+      hudCtx.restore();
+      window.__renderer.render(window.__threeScene, window.__camera);
+      window.__outCtx.clearRect(0, 0, pw, ph);
+      window.__outCtx.drawImage(window.__glCanvas, 0, 0);
+      window.__outCtx.drawImage(window.__hudCanvas, 0, 0);
+      const dataUrl = window.__outCanvas.toDataURL('image/png');
+      return { b64: dataUrl.split(',')[1], sfx: window.__sfxEvents };
+    }, PW, PH, scale);
+
+    let sceneAudio = wavPath;
+    if (frame0.sfx && frame0.sfx.length > 0) {
+      const sfxJson = path.join(jobDir, `scene_${sid}_sfx.json`);
+      const mixedWav = path.join(jobDir, `scene_${sid}_mixed.wav`);
+      fs.writeFileSync(sfxJson, JSON.stringify(frame0.sfx, null, 2), 'utf8');
+      execFileSync(PYTHON, [AUDIO_MIX_PY, 'scene-sfx', wavPath, sfxJson, String(dur), mixedWav], { stdio: 'pipe', windowsHide: true });
+      sceneAudio = mixedWav;
+    }
+
+    const ff = spawn(FFMPEG, [
+      '-y', '-f', 'image2pipe', '-vcodec', 'png', '-framerate', String(fps), '-i', '-', '-i', sceneAudio,
+      '-vf', 'format=yuv420p', '-r', String(fps),
+      '-c:v', 'libx264', '-preset', ffPreset, '-crf', ffCrf, '-pix_fmt', 'yuv420p',
+      '-c:a', 'aac', '-b:a', '192k', '-af', 'apad', '-t', String(dur), '-movflags', '+faststart', outMp4
+    ], { stdio: ['pipe', 'ignore', 'pipe'], windowsHide: true });
+
+    let ffErr = '';
+    ff.stderr.on('data', d => { ffErr += d.toString(); });
+
+    if (!ff.stdin.write(Buffer.from(frame0.b64, 'base64'))) {
+      await new Promise(r => ff.stdin.once('drain', r));
+    }
+
+    for (let i = 1; i < frames; i++) {
+      const b64 = await page.evaluate((t, pw, ph, scScale) => {
+        window.__collecting = false;
+        const hudCtx = window.__hudCtx;
+        hudCtx.setTransform(1, 0, 0, 1, 0, 0);
+        hudCtx.clearRect(0, 0, pw, ph);
+        hudCtx.save();
+        hudCtx.scale(scScale, scScale);
+        window.__scene(window.__mk(t), window.__api);
+        hudCtx.restore();
+        window.__renderer.render(window.__threeScene, window.__camera);
+        window.__outCtx.clearRect(0, 0, pw, ph);
+        window.__outCtx.drawImage(window.__glCanvas, 0, 0);
+        window.__outCtx.drawImage(window.__hudCanvas, 0, 0);
+        return window.__outCanvas.toDataURL('image/png').split(',')[1];
       }, i / fps, PW, PH, scale);
       if (!ff.stdin.write(Buffer.from(b64, 'base64'))) {
         await new Promise(r => ff.stdin.once('drain', r));
@@ -444,7 +911,7 @@ function runQc(mp4Path, expectedW, expectedH, expectedFps) {
   for (const sc of scenes) {
     const sType = sc.type || 'canvas';
     if (!sc.text) throw new Error(`Scene ${sc.scene_id} missing text`);
-    if (sType === 'canvas') {
+    if (sType === 'canvas' || sType === 'three_d') {
       if (!sc.javascript_function) throw new Error(`Scene ${sc.scene_id} missing javascript_function`);
       const problems = validateScene(sc.javascript_function);
       if (problems.length) throw new Error(`Scene ${sc.scene_id} rejected: ${problems.join('; ')}`);
@@ -517,19 +984,27 @@ function runQc(mp4Path, expectedW, expectedH, expectedFps) {
   }
 
   const hasCanvas = sceneOutputs.some(item => !item.sc.type || item.sc.type === 'canvas');
+  const hasThreeD = sceneOutputs.some(item => item.sc.type === 'three_d');
   const canvasEngine = getCanvasEngine();
   const concurrency = Math.min(sceneOutputs.length, Math.max(1, Number(project.output && project.output.concurrency) || 2));
-  writeStatus(jobDir, { state: 'rendering', progress: `Rendering ${sceneOutputs.length} scene(s) (${canvasEngine}, concurrency=${concurrency})` });
+  writeStatus(jobDir, { state: 'rendering', progress: `Rendering ${sceneOutputs.length} scene(s) (${canvasEngine}${hasThreeD ? '+three_d' : ''}, concurrency=${concurrency})` });
 
   let browser = null;
-  if (hasCanvas && canvasEngine === 'chrome') {
+  if (hasThreeD || (hasCanvas && canvasEngine === 'chrome')) {
     const puppeteer = require('puppeteer-core');
-    browser = await puppeteer.launch({ executablePath: CHROME, headless: true });
+    const launchArgs = ['--no-sandbox', '--disable-setuid-sandbox', '--enable-webgl', '--ignore-gpu-blocklist'];
+    if (process.platform !== 'win32' || process.env.CI === 'true' || process.env.VIDANIMATION_SWIFTSHADER === '1') {
+      launchArgs.push('--use-gl=angle', '--use-angle=swiftshader-webgl', '--enable-unsafe-swiftshader');
+    }
+    browser = await puppeteer.launch({ executablePath: resolveChromePath(), headless: true, args: launchArgs });
   }
   let mp4Parts;
   try {
     mp4Parts = await runWithConcurrency(sceneOutputs, concurrency, async (item) => {
       const sType = item.sc.type || 'canvas';
+      if (sType === 'three_d') {
+        return renderThreeDScene(browser, jobDir, item, LW, LH, PW, PH, scale, fps, profile);
+      }
       if (sType === 'boiling_title') {
         return renderBoilingTitleScene(jobDir, item, PW, PH, fps);
       }

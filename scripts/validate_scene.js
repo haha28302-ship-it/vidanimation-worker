@@ -1,4 +1,4 @@
-// Deterministic scene validator: rejects forbidden APIs before render.
+// Deterministic scene validator: rejects forbidden APIs before render (supports canvas & three_d scenes).
 const FORBIDDEN = [
   /Math\.random/, /requestAnimationFrame/, /setTimeout|setInterval/, /\bDate\b/, /performance\./,
   /\bwindow\b/, /\bdocument\b/, /\bfetch\b/, /XMLHttpRequest|WebSocket/, /\bimport\b|\brequire\b/,
