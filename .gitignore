@@ -1,0 +1,11 @@
+node_modules/
+.venv/
+.env
+work/
+models/*.onnx
+models/*.onnx.json
+*.mp4
+*.wav
+*.mp3
+*.log
+__pycache__/

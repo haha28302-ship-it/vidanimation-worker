@@ -1,0 +1,10 @@
+--extra-index-url https://download.pytorch.org/whl/cpu
+piper-tts==1.9.0
+edge-tts
+torch
+torchaudio
+soundfile
+pillow
+numpy
+scipy
+python-dotenv

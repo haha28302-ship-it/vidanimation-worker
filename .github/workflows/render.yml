@@ -1,0 +1,122 @@
+name: Vidanimation Cloud Render
+
+run-name: "Render ${{ inputs.job_id }}"
+
+on:
+  workflow_dispatch:
+    inputs:
+      job_id:
+        description: "Unique job identifier"
+        required: true
+        type: string
+      project_b64:
+        description: "Gzip+Base64 encoded project.json (for payloads <= 48KB)"
+        required: false
+        default: ""
+        type: string
+      project_repo_path:
+        description: "Repo path to project JSON when payload > 48KB"
+        required: false
+        default: ""
+        type: string
+
+jobs:
+  render:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout worker repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - name: Install Node dependencies
+        run: npm ci
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Cache Python virtualenv
+        id: cache-venv
+        uses: actions/cache@v4
+        with:
+          path: .venv
+          key: venv-${{ runner.os }}-${{ hashFiles('requirements-worker.txt') }}
+
+      - name: Install Python dependencies
+        if: steps.cache-venv.outputs.cache-hit != 'true'
+        run: |
+          python -m venv .venv
+          .venv/bin/pip install --upgrade pip
+          .venv/bin/pip install -r requirements-worker.txt
+
+      - name: Cache Piper & MMS_FA models
+        uses: actions/cache@v4
+        with:
+          path: |
+            models
+            ~/.cache/torch/hub/checkpoints
+          key: models-v1-id_ID-news_tts-medium
+
+      - name: Ensure Piper Indonesian voice model
+        run: |
+          mkdir -p models
+          if [ ! -f models/id_ID-news_tts-medium.onnx ]; then
+            curl -fsSL -o models/id_ID-news_tts-medium.onnx "https://huggingface.co/rhasspy/piper-voices/resolve/main/id/id_ID/news_tts/medium/id_ID-news_tts-medium.onnx"
+          fi
+          if [ ! -f models/id_ID-news_tts-medium.onnx.json ]; then
+            curl -fsSL -o models/id_ID-news_tts-medium.onnx.json "https://huggingface.co/rhasspy/piper-voices/resolve/main/id/id_ID/news_tts/medium/id_ID-news_tts-medium.onnx.json"
+          fi
+
+      - name: Prepare job workspace
+        env:
+          JOB_ID: ${{ inputs.job_id }}
+          PROJECT_B64: ${{ inputs.project_b64 }}
+          PROJECT_REPO_PATH: ${{ inputs.project_repo_path }}
+        run: |
+          mkdir -p "work/jobs/$JOB_ID" work/final
+          node -e '
+            const fs = require("fs");
+            const zlib = require("zlib");
+            const jobId = process.env.JOB_ID;
+            const b64 = (process.env.PROJECT_B64 || "").trim();
+            const repoPath = (process.env.PROJECT_REPO_PATH || "").trim();
+            const outFile = `work/jobs/${jobId}/project.json`;
+            if (b64) {
+              const json = zlib.gunzipSync(Buffer.from(b64, "base64")).toString("utf8");
+              fs.writeFileSync(outFile, json, "utf8");
+            } else if (repoPath && fs.existsSync(repoPath)) {
+              fs.copyFileSync(repoPath, outFile);
+            } else {
+              throw new Error("Missing project_b64 and project_repo_path");
+            }
+          '
+
+      - name: Render video (Skia + Strict Free Mode)
+        env:
+          STRICT_FREE_MODE: "true"
+          CANVAS_ENGINE: "skia"
+          FINAL_OUTPUT_DIR: "${{ github.workspace }}/work/final"
+        run: node scripts/run_job.js "work/jobs/${{ inputs.job_id }}"
+
+      - name: Upload final MP4, contact sheet, and QC artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: vidanimation-${{ inputs.job_id }}
+          retention-days: 7
+          path: |
+            work/final/*
+            work/jobs/${{ inputs.job_id }}/status.json
+            work/jobs/${{ inputs.job_id }}/qc-report.json
+            work/jobs/${{ inputs.job_id }}/project_completed.json
+            work/jobs/${{ inputs.job_id }}/worker.log
