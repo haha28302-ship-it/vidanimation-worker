@@ -1,4 +1,4 @@
-name: Vidanimation Cloud Render
+name: Engine-Vid Cloud Render
 
 run-name: "Render ${{ inputs.job_id }}"
 
@@ -123,7 +123,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: vidanimation-${{ inputs.job_id }}
+          name: engine-vid-${{ inputs.job_id }}
           retention-days: 7
           path: |
             work/final/*

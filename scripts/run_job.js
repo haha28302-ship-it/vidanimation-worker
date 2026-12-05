@@ -26,9 +26,6 @@ const NORMALIZER_PY = path.join(__dirname, 'text_normalizer.py');
 const ALIGN_BATCH_PY = path.join(__dirname, 'align_batch.py');
 const AUDIO_MIX_PY = path.join(__dirname, 'audio_mix.py');
 const QA_VIDEO_PY = path.join(__dirname, 'qa_video.py');
-const GEN_IMAGE_PY = path.join(__dirname, 'media', 'generate_image.py');
-const GEN_VIDEO_PY = path.join(__dirname, 'media', 'generate_video.py');
-const GEN_MUSIC_PY = path.join(__dirname, 'media', 'generate_music.py');
 const POSTPROCESS_PY = path.join(__dirname, 'media', 'postprocess.py');
 const CHROME = process.env.CHROME_PATH || 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe';
 const THREE_BUILD_DIR = path.join(ROOT, 'node_modules', 'three', 'build');
@@ -68,7 +65,7 @@ function buildFontFaceCss() {
 }
 const FFMPEG = process.env.FFMPEG_PATH || 'ffmpeg';
 const FFPROBE = process.env.FFPROBE_PATH || 'ffprobe';
-const FINAL_DIR = process.env.FINAL_OUTPUT_DIR || 'D:\\AG\\05_Output\\vidanimation\\Final';
+const FINAL_DIR = process.env.FINAL_OUTPUT_DIR || 'D:\\AG\\05_Output\\engine-vid\\Final';
 
 function writeStatus(jobDir, patch) {
   const sf = path.join(jobDir, 'status.json');
@@ -734,10 +731,9 @@ async function renderThreeDScene(browser, jobDir, item, LW, LH, PW, PH, scale, f
 function renderImageMotionScene(jobDir, item, PW, PH, fps, aspectRatio) {
   const { sid, sc, dur, wavPath } = item;
   const outMp4 = path.join(jobDir, `scene_${sid}.mp4`);
-  let imgPath = sc.image_path;
+  const imgPath = sc.image_path;
   if (!imgPath) {
-    imgPath = path.join(jobDir, `scene_${sid}_img.png`);
-    execFileSync(PYTHON, [GEN_IMAGE_PY, sc.image_prompt, '--aspect-ratio', aspectRatio, '-o', imgPath], { stdio: 'pipe', windowsHide: true });
+    throw new Error(`Scene ${sid} (image_motion) requires local image_path (paid image_prompt is disabled in STRICT_FREE_MODE).`);
   }
   execFileSync(PYTHON, [
     POSTPROCESS_PY, 'image-motion',
@@ -751,14 +747,9 @@ function renderImageMotionScene(jobDir, item, PW, PH, fps, aspectRatio) {
 function renderAiVideoScene(jobDir, item, PW, PH, fps, aspectRatio) {
   const { sid, sc, dur, wavPath } = item;
   const outMp4 = path.join(jobDir, `scene_${sid}.mp4`);
-  let srcVid = sc.video_path;
+  const srcVid = sc.video_path;
   if (!srcVid) {
-    srcVid = path.join(jobDir, `scene_${sid}_ai.mp4`);
-    const genDur = Math.max(3, Math.min(15, Math.ceil(dur)));
-    execFileSync(PYTHON, [
-      GEN_VIDEO_PY, sc.video_prompt,
-      '--aspect-ratio', aspectRatio, '--duration', String(genDur), '--output', srcVid
-    ], { stdio: 'pipe', windowsHide: true });
+    throw new Error(`Scene ${sid} (ai_video) requires local video_path (paid video_prompt is disabled in STRICT_FREE_MODE).`);
   }
   const vf = `scale=${PW}:${PH}:force_original_aspect_ratio=increase,crop=${PW}:${PH},fps=${fps},format=yuv420p`;
   execFileSync(FFMPEG, [
@@ -1114,8 +1105,7 @@ function runQc(mp4Path, expectedW, expectedH, expectedFps) {
     fs.writeFileSync(tlPath, JSON.stringify(timeline, null, 2), 'utf8');
     execFileSync(PYTHON, [AUDIO_MIX_PY, 'synth-bgm-timeline', tlPath, String(totalDur), bgmPath], { stdio: 'pipe', windowsHide: true });
   } else if (!bgmPath && project.style && project.style.bgm_prompt) {
-    bgmPath = path.join(jobDir, 'bgm.mp3');
-    execFileSync(PYTHON, [GEN_MUSIC_PY, project.style.bgm_prompt, '-o', bgmPath], { stdio: 'pipe', windowsHide: true });
+    throw new Error('Blocked by STRICT_FREE_MODE: paid bgm_prompt is disabled. Use bgm_path or bgm_preset.');
   }
 
   const mixArgs = [AUDIO_MIX_PY, 'master-mix', assembledMp4, mixedMp4, '--loudnorm'];

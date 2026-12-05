@@ -15,7 +15,7 @@ function ghHeaders(token) {
     Authorization: `Bearer ${token}`,
     Accept: 'application/vnd.github+json',
     'X-GitHub-Api-Version': '2022-11-28',
-    'User-Agent': 'vidanimation-mcp/3.0'
+    'User-Agent': 'engine-vid-mcp/3.2'
   };
 }
 
@@ -234,8 +234,8 @@ async function fetchCloudResult(jobId, jobDir, finalDir, pythonBin) {
     const artRes = await ghFetch(`/repos/${meta.repo}/actions/runs/${meta.run_id}/artifacts`);
     if (!artRes.ok) throw new Error(`Failed to list artifacts (${artRes.status})`);
     const artData = await artRes.json();
-    const targetName = `vidanimation-${jobId}`;
-    const art = (artData.artifacts || []).find(a => a.name === targetName) || (artData.artifacts || [])[0];
+    const targetName = `engine-vid-${jobId}`;
+    const art = (artData.artifacts || []).find(a => a.name === targetName || a.name === `vidanimation-${jobId}`) || (artData.artifacts || [])[0];
     if (!art) throw new Error(`Artifact '${targetName}' not found for run ${meta.run_id}`);
 
     const dlRes = await ghFetch(art.archive_download_url);

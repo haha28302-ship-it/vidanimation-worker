@@ -1,6 +1,6 @@
 {
-  "name": "vidanimation",
-  "version": "1.0.0",
+  "name": "engine-vid",
+  "version": "3.2.0",
   "description": "",
   "main": "index.js",
   "scripts": {

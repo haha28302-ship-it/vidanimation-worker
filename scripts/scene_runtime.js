@@ -34,6 +34,10 @@ function registerStudioFonts() {
       GlobalFonts.registerFromPath(full, 'Fredoka');
     } else if (lower.includes('nunito')) {
       GlobalFonts.registerFromPath(full, 'Nunito');
+    } else if (lower.includes('poppins')) {
+      GlobalFonts.registerFromPath(full, 'Poppins');
+    } else if (lower.includes('jetbrains')) {
+      GlobalFonts.registerFromPath(full, 'JetBrainsMono');
     } else {
       GlobalFonts.registerFromPath(full, 'StudioSans');
       GlobalFonts.registerFromPath(full, 'Segoe UI');

@@ -42,7 +42,7 @@ async function api(token, urlPath, opts = {}) {
       Authorization: `Bearer ${token}`,
       Accept: 'application/vnd.github+json',
       'X-GitHub-Api-Version': '2022-11-28',
-      'User-Agent': 'vidanimation-sync/3.0',
+      'User-Agent': 'engine-vid-sync/3.2',
       ...(opts.headers || {})
     }
   });
@@ -112,7 +112,7 @@ async function api(token, urlPath, opts = {}) {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
-      message: 'Sync vidanimation v3.0 cloud worker',
+      message: 'Sync engine-vid v3.2 cloud worker',
       tree: tree.sha,
       parents: [baseCommitSha]
     })
