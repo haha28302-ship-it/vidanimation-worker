@@ -813,10 +813,40 @@ function mixSceneExplicitSfx(jobDir, sid, wavPath, sfxList, dur) {
   return mixedWav;
 }
 
-async function renderBlenderScene(jobDir, item, PW, PH, fps, profile, project, captionStyle) {
+async function spawnBlenderAsync(blenderBin, args, logPath, isLocalWin) {
+  const logStream = fs.createWriteStream(logPath, { flags: 'w' });
+  await new Promise((resolve, reject) => {
+    const child = spawn(blenderBin, args, { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
+    if (isLocalWin && child.pid) {
+      try {
+        os.setPriority(child.pid, os.constants.priority.PRIORITY_BELOW_NORMAL);
+      } catch (_) {}
+    }
+    let tail = '';
+    const onData = (chunk) => {
+      const s = chunk.toString();
+      logStream.write(s);
+      tail = (tail + s).slice(-2500);
+    };
+    child.stdout.on('data', onData);
+    child.stderr.on('data', onData);
+    child.on('error', (err) => {
+      logStream.end();
+      reject(new Error(`Blender spawn failed (${blenderBin}): ${err.message}`));
+    });
+    child.on('close', (code) => {
+      logStream.end();
+      if (code !== 0) {
+        reject(new Error(`Blender exited with code ${code}. Tail:\n${tail}`));
+      } else {
+        resolve();
+      }
+    });
+  });
+}
+
+function prepareBlenderSceneFiles(jobDir, item, PW, PH, fps, project) {
   const { sid, sc, words, wordsPath, dur, wavPath } = item;
-  const rawMp4 = path.join(jobDir, `scene_${sid}_raw.mp4`);
-  const outMp4 = path.join(jobDir, `scene_${sid}.mp4`);
   const frames = Math.ceil(dur * fps);
   if (frames > fps * 120) throw new Error(`Scene ${sid} exceeds max frames (${frames})`);
 
@@ -879,47 +909,43 @@ async function renderBlenderScene(jobDir, item, PW, PH, fps, profile, project, c
     assets_dir: process.env.ENGINE_VID_ASSETS_DIR || 'D:\\AG\\03_Resources\\EngineVid-Assets'
   };
   fs.writeFileSync(metaPath, JSON.stringify(meta, null, 2), 'utf8');
+  return { scriptPath, metaPath, meta, outFramesDir, frames, previewStillsOnly };
+}
 
-  const blenderBin = resolveBlenderPath();
-  const isLocalWin = IS_WIN && process.env.CI !== 'true';
-  const args = ['--background', '--factory-startup', '--python-exit-code', '1'];
-  if (isLocalWin) {
-    const threads = Math.max(1, Number(sc.threads || process.env.BLENDER_THREADS || 8));
-    args.push('--threads', String(threads));
-  }
-  args.push('--python', scriptPath, '--', metaPath);
+async function renderBlenderScene(jobDir, item, PW, PH, fps, profile, project, captionStyle, skipIfFramesReady = false) {
+  const { sid, sc, wordsPath, dur, wavPath } = item;
+  const rawMp4 = path.join(jobDir, `scene_${sid}_raw.mp4`);
+  const outMp4 = path.join(jobDir, `scene_${sid}.mp4`);
+  const prep = prepareBlenderSceneFiles(jobDir, item, PW, PH, fps, project);
+  const { scriptPath, metaPath, outFramesDir, frames, previewStillsOnly } = prep;
 
-  const logPath = path.join(jobDir, `scene_${sid}_blender.log`);
-  const logStream = fs.createWriteStream(logPath, { flags: 'w' });
-
-  await new Promise((resolve, reject) => {
-    const child = spawn(blenderBin, args, { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
-    if (isLocalWin && child.pid) {
-      try {
-        os.setPriority(child.pid, os.constants.priority.PRIORITY_BELOW_NORMAL);
-      } catch (_) {}
-    }
-    let tail = '';
-    const onData = (chunk) => {
-      const s = chunk.toString();
-      logStream.write(s);
-      tail = (tail + s).slice(-2500);
-    };
-    child.stdout.on('data', onData);
-    child.stderr.on('data', onData);
-    child.on('error', (err) => {
-      logStream.end();
-      reject(new Error(`Blender spawn failed (${blenderBin}): ${err.message}`));
-    });
-    child.on('close', (code) => {
-      logStream.end();
-      if (code !== 0) {
-        reject(new Error(`Blender exited with code ${code}. Tail:\n${tail}`));
-      } else {
-        resolve();
+  let framesReady = false;
+  if (skipIfFramesReady && !previewStillsOnly) {
+    let missing = 0;
+    for (let f = 0; f < frames; f++) {
+      if (!fs.existsSync(path.join(outFramesDir, `frame_${String(f).padStart(5, '0')}.png`))) {
+        missing++;
       }
-    });
-  });
+    }
+    if (missing === 0) {
+      framesReady = true;
+    } else if (missing < frames) {
+      throw new Error(`Scene ${sid} (--resume-after-prep) missing ${missing}/${frames} rendered PNG frames in ${outFramesDir}`);
+    }
+  }
+
+  if (!framesReady) {
+    const blenderBin = resolveBlenderPath();
+    const isLocalWin = IS_WIN && process.env.CI !== 'true';
+    const args = ['--background', '--factory-startup', '--python-exit-code', '1'];
+    if (isLocalWin) {
+      const threads = Math.max(1, Number(sc.threads || process.env.BLENDER_THREADS || 8));
+      args.push('--threads', String(threads));
+    }
+    args.push('--python', scriptPath, '--', metaPath);
+    const logPath = path.join(jobDir, `scene_${sid}_blender.log`);
+    await spawnBlenderAsync(blenderBin, args, logPath, isLocalWin);
+  }
 
   const sceneAudio = mixSceneExplicitSfx(jobDir, sid, wavPath, sc.sfx, dur);
   const isPreview = profile === 'preview' || previewStillsOnly;
@@ -1351,8 +1377,56 @@ function runQc(mp4Path, expectedW, expectedH, expectedFps) {
   const tStart = Date.now();
   const jobDir = process.argv[2];
   if (!jobDir) throw new Error('Missing job_dir argument');
+  const PREP_ONLY = process.argv.includes('--prep-only');
+  const RESUME_AFTER_PREP = process.argv.includes('--resume-after-prep');
+  const shardArgIdx = process.argv.indexOf('--blender-shard');
+  const SHARD_SPEC = shardArgIdx >= 0 ? process.argv[shardArgIdx + 1] : null;
+
   const projectPath = path.join(jobDir, 'project.json');
   const project = JSON.parse(fs.readFileSync(projectPath, 'utf8'));
+
+  if (SHARD_SPEC) {
+    const [idxStr, totalStr] = String(SHARD_SPEC).split('/');
+    const shardIdx = parseInt(idxStr, 10);
+    const shardTotal = parseInt(totalStr, 10);
+    if (!Number.isFinite(shardIdx) || !Number.isFinite(shardTotal) || shardIdx < 0 || shardIdx >= shardTotal) {
+      throw new Error(`Invalid --blender-shard spec: ${SHARD_SPEC}`);
+    }
+    const prepState = JSON.parse(fs.readFileSync(path.join(jobDir, 'prep_state.json'), 'utf8'));
+    const blenderBin = resolveBlenderPath();
+    const isLocalWin = IS_WIN && process.env.CI !== 'true';
+    for (const item of prepState.sceneOutputs) {
+      if ((item.sc.type || 'canvas') !== 'blender_py') continue;
+      const sid = item.sid;
+      const frames = Math.ceil(item.dur * prepState.fps);
+      const chunk = Math.ceil(frames / shardTotal);
+      const frameStart = shardIdx * chunk;
+      const frameEnd = Math.min(frames, frameStart + chunk);
+      if (frameStart >= frameEnd) continue;
+
+      const scriptPath = path.join(jobDir, `scene_${sid}_blender.py`);
+      const baseMeta = JSON.parse(fs.readFileSync(path.join(jobDir, `scene_${sid}_blender_meta.json`), 'utf8'));
+      const outFramesDir = path.join(jobDir, `scene_${sid}_frames`);
+      fs.mkdirSync(outFramesDir, { recursive: true });
+      const shardMetaPath = path.join(jobDir, `scene_${sid}_blender_meta_shard_${shardIdx}.json`);
+      fs.writeFileSync(shardMetaPath, JSON.stringify({
+        ...baseMeta,
+        out_frames_dir: outFramesDir,
+        frame_start: frameStart,
+        frame_end: frameEnd
+      }, null, 2), 'utf8');
+
+      const args = ['--background', '--factory-startup', '--python-exit-code', '1'];
+      if (isLocalWin) {
+        const threads = Math.max(1, Number(item.sc.threads || process.env.BLENDER_THREADS || 8));
+        args.push('--threads', String(threads));
+      }
+      args.push('--python', scriptPath, '--', shardMetaPath);
+      const logPath = path.join(jobDir, `scene_${sid}_blender_shard_${shardIdx}.log`);
+      await spawnBlenderAsync(blenderBin, args, logPath, isLocalWin);
+    }
+    return;
+  }
 
   const profile = (project.output && project.output.profile) || 'master';
   const aspectRatio = (project.output && project.output.aspect_ratio) || '9:16';
@@ -1414,75 +1488,123 @@ function runQc(mp4Path, expectedW, expectedH, expectedFps) {
     }
   }
 
-  writeStatus(jobDir, { state: 'audio_and_alignment', progress: `Normalizing & synthesizing ${scenes.length} scene audio(s)` });
-  const rawTextsPath = path.join(jobDir, 'raw_texts.json');
-  fs.writeFileSync(rawTextsPath, JSON.stringify(scenes.map(s => s.text)), 'utf8');
-  const normRaw = execFileSync(PYTHON, [NORMALIZER_PY, '--json-file', rawTextsPath], { stdio: 'pipe', windowsHide: true }).toString();
-  const normalizedList = JSON.parse(normRaw);
-
-  const alignManifest = [];
-  const prepItems = [];
+  const manifestPath = path.join(jobDir, 'align_manifest.json');
+  let prepItems = [];
   let ttsFallbackUsed = false;
   let ttsFallbackReason = null;
+  let sceneOutputs = [];
+  let globalOffset = 0;
 
-  for (let idx = 0; idx < scenes.length; idx++) {
-    const sc = scenes[idx];
-    const sid = sc.scene_id || (idx + 1);
-    const wavPath = path.join(jobDir, `scene_${sid}.wav`);
-    const wordsPath = path.join(jobDir, `scene_${sid}_words.json`);
-    const norm = normalizedList[idx] || { spoken_text: sc.text, spans: [] };
+  if (RESUME_AFTER_PREP && fs.existsSync(path.join(jobDir, 'prep_state.json'))) {
+    const prepState = JSON.parse(fs.readFileSync(path.join(jobDir, 'prep_state.json'), 'utf8'));
+    globalOffset = prepState.globalOffset;
+    ttsFallbackUsed = Boolean(prepState.ttsFallbackUsed);
+    ttsFallbackReason = prepState.ttsFallbackReason || null;
+    sceneOutputs = prepState.sceneOutputs.map(it => ({
+      ...it,
+      wavPath: path.join(jobDir, `scene_${it.sid}.wav`),
+      wordsPath: path.join(jobDir, `scene_${it.sid}_words.json`)
+    }));
+    prepItems = sceneOutputs.map(it => ({ sid: it.sid, sc: it.sc, wavPath: it.wavPath, wordsPath: it.wordsPath }));
+  } else {
+    writeStatus(jobDir, { state: 'audio_and_alignment', progress: `Normalizing & synthesizing ${scenes.length} scene audio(s)` });
+    const rawTextsPath = path.join(jobDir, 'raw_texts.json');
+    fs.writeFileSync(rawTextsPath, JSON.stringify(scenes.map(s => s.text)), 'utf8');
+    const normRaw = execFileSync(PYTHON, [NORMALIZER_PY, '--json-file', rawTextsPath], { stdio: 'pipe', windowsHide: true }).toString();
+    const normalizedList = JSON.parse(normRaw);
 
-    if (sc.voice_path && fs.existsSync(sc.voice_path)) {
-      execFileSync(PYTHON, [TTS_PREP_PY, 'prepare-external', sc.voice_path, wavPath], { stdio: 'pipe', windowsHide: true });
-    } else if (voiceEngine === 'gemini_tts') {
-      try {
-        const gArgs = [TTS_GEMINI_PY, norm.spoken_text, wavPath, '--voice', voiceId || 'Puck', '--preset', voicePreset];
-        if (voiceStylePrompt) gArgs.push('--style-prompt', voiceStylePrompt);
-        execFileSync(PYTHON, gArgs, { stdio: 'pipe', windowsHide: true });
-      } catch (gemErr) {
-        ttsFallbackUsed = true;
-        ttsFallbackReason = String(gemErr.message || gemErr).slice(0, 200);
+    const alignManifest = [];
+    for (let idx = 0; idx < scenes.length; idx++) {
+      const sc = scenes[idx];
+      const sid = sc.scene_id || (idx + 1);
+      const wavPath = path.join(jobDir, `scene_${sid}.wav`);
+      const wordsPath = path.join(jobDir, `scene_${sid}_words.json`);
+      const norm = normalizedList[idx] || { spoken_text: sc.text, spans: [] };
+
+      if (sc.voice_path && fs.existsSync(sc.voice_path)) {
+        execFileSync(PYTHON, [TTS_PREP_PY, 'prepare-external', sc.voice_path, wavPath], { stdio: 'pipe', windowsHide: true });
+      } else if (voiceEngine === 'gemini_tts') {
         try {
-          execFileSync(PYTHON, [TTS_EDGE_PY, 'id-ID-ArdiNeural', norm.spoken_text, wavPath, voiceRate, voicePitch], { stdio: 'pipe', windowsHide: true });
-        } catch (_) {
+          const gArgs = [TTS_GEMINI_PY, norm.spoken_text, wavPath, '--voice', voiceId || 'Puck', '--preset', voicePreset];
+          if (voiceStylePrompt) gArgs.push('--style-prompt', voiceStylePrompt);
+          execFileSync(PYTHON, gArgs, { stdio: 'pipe', windowsHide: true });
+        } catch (gemErr) {
+          ttsFallbackUsed = true;
+          ttsFallbackReason = String(gemErr.message || gemErr).slice(0, 200);
+          try {
+            execFileSync(PYTHON, [TTS_EDGE_PY, 'id-ID-ArdiNeural', norm.spoken_text, wavPath, voiceRate, voicePitch], { stdio: 'pipe', windowsHide: true });
+          } catch (_) {
+            execFileSync(PYTHON, [TTS_PY, MODEL, norm.spoken_text, wavPath], { stdio: 'pipe', windowsHide: true });
+          }
+        }
+      } else if (voiceEngine === 'edge_tts') {
+        try {
+          execFileSync(PYTHON, [TTS_EDGE_PY, voiceId, norm.spoken_text, wavPath, voiceRate, voicePitch], { stdio: 'pipe', windowsHide: true });
+        } catch (edgeErr) {
+          ttsFallbackUsed = true;
+          ttsFallbackReason = String(edgeErr.message || edgeErr).slice(0, 200);
           execFileSync(PYTHON, [TTS_PY, MODEL, norm.spoken_text, wavPath], { stdio: 'pipe', windowsHide: true });
         }
-      }
-    } else if (voiceEngine === 'edge_tts') {
-      try {
-        execFileSync(PYTHON, [TTS_EDGE_PY, voiceId, norm.spoken_text, wavPath, voiceRate, voicePitch], { stdio: 'pipe', windowsHide: true });
-      } catch (edgeErr) {
-        ttsFallbackUsed = true;
-        ttsFallbackReason = String(edgeErr.message || edgeErr).slice(0, 200);
+      } else {
         execFileSync(PYTHON, [TTS_PY, MODEL, norm.spoken_text, wavPath], { stdio: 'pipe', windowsHide: true });
       }
-    } else {
-      execFileSync(PYTHON, [TTS_PY, MODEL, norm.spoken_text, wavPath], { stdio: 'pipe', windowsHide: true });
+      alignManifest.push({ scene_id: sid, wav: wavPath, text: norm.spoken_text, display_spans: norm.spans, out_json: wordsPath });
+      prepItems.push({ sid, sc, wavPath, wordsPath });
     }
-    alignManifest.push({ scene_id: sid, wav: wavPath, text: norm.spoken_text, display_spans: norm.spans, out_json: wordsPath });
-    prepItems.push({ sid, sc, wavPath, wordsPath });
-  }
 
-  writeStatus(jobDir, { state: 'audio_and_alignment', progress: `Batch forced alignment (${scenes.length} scenes)` });
-  const manifestPath = path.join(jobDir, 'align_manifest.json');
-  fs.writeFileSync(manifestPath, JSON.stringify(alignManifest, null, 2), 'utf8');
-  execFileSync(PYTHON, [ALIGN_BATCH_PY, manifestPath], { stdio: 'pipe', windowsHide: true });
+    writeStatus(jobDir, { state: 'audio_and_alignment', progress: `Batch forced alignment (${scenes.length} scenes)` });
+    fs.writeFileSync(manifestPath, JSON.stringify(alignManifest, null, 2), 'utf8');
+    execFileSync(PYTHON, [ALIGN_BATCH_PY, manifestPath], { stdio: 'pipe', windowsHide: true });
 
-  const sceneOutputs = [];
-  let globalOffset = 0;
-  for (const item of prepItems) {
-    const aligned = JSON.parse(fs.readFileSync(item.wordsPath, 'utf8'));
-    const words = aligned.words
-      .filter(w => w.start != null)
-      .map(w => ({ text: w.text, at: w.start, end: w.end, key: Boolean(w.key) }));
-    const dur = Math.round((aligned.duration + 0.35) * 1000) / 1000;
+    for (const item of prepItems) {
+      const aligned = JSON.parse(fs.readFileSync(item.wordsPath, 'utf8'));
+      const words = aligned.words
+        .filter(w => w.start != null)
+        .map(w => ({ text: w.text, at: w.start, end: w.end, key: Boolean(w.key) }));
+      const dur = Math.round((aligned.duration + 0.35) * 1000) / 1000;
 
-    item.sc.duration_seconds = dur;
-    item.sc.start_global_seconds = Math.round(globalOffset * 1000) / 1000;
-    item.sc.word_timestamps = aligned.words;
-    globalOffset += dur;
+      item.sc.duration_seconds = dur;
+      item.sc.start_global_seconds = Math.round(globalOffset * 1000) / 1000;
+      item.sc.word_timestamps = aligned.words;
+      globalOffset += dur;
 
-    sceneOutputs.push({ ...item, words, dur, problems: aligned.problems || [] });
+      sceneOutputs.push({ ...item, words, dur, problems: aligned.problems || [] });
+    }
+
+    if (PREP_ONLY) {
+      let hasBlenderPrep = false;
+      for (const item of sceneOutputs) {
+        if ((item.sc.type || 'canvas') === 'blender_py') {
+          hasBlenderPrep = true;
+          prepareBlenderSceneFiles(jobDir, item, PW, PH, fps, project);
+        }
+      }
+      const prepState = {
+        profile,
+        aspectRatio,
+        LW,
+        LH,
+        scale,
+        PW,
+        PH,
+        fps,
+        captionStyle,
+        globalOffset,
+        ttsFallbackUsed,
+        ttsFallbackReason,
+        hasBlender: hasBlenderPrep,
+        sceneOutputs: sceneOutputs.map(it => ({
+          sid: it.sid,
+          sc: it.sc,
+          words: it.words,
+          dur: it.dur,
+          problems: it.problems
+        }))
+      };
+      fs.writeFileSync(path.join(jobDir, 'prep_state.json'), JSON.stringify(prepState, null, 2), 'utf8');
+      writeStatus(jobDir, { state: 'prepped', progress: 'Prepared TTS, alignment, and Blender metadata', has_blender: hasBlenderPrep });
+      return;
+    }
   }
 
   const hasCanvas = sceneOutputs.some(item => !item.sc.type || item.sc.type === 'canvas');
@@ -1512,7 +1634,7 @@ function runQc(mp4Path, expectedW, expectedH, expectedFps) {
         return renderDeep3DHtmlScene(browser, jobDir, item, LW, LH, PW, PH, scale, fps, profile, project);
       }
       if (sType === 'blender_py') {
-        return renderBlenderScene(jobDir, item, PW, PH, fps, profile, project, captionStyle);
+        return renderBlenderScene(jobDir, item, PW, PH, fps, profile, project, captionStyle, RESUME_AFTER_PREP);
       }
       if (sType === 'boiling_title') {
         return renderBoilingTitleScene(jobDir, item, PW, PH, fps);

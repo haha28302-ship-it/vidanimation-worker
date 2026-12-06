@@ -21,42 +21,24 @@ on:
         type: string
 
 jobs:
-  render:
+  prep:
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 15
     permissions:
       contents: read
+    outputs:
+      has_blender: ${{ steps.prep_out.outputs.has_blender }}
 
     steps:
       - name: Checkout worker repository
         uses: actions/checkout@v4
 
-      - name: Install FFmpeg, Chromium, and headless Blender runtime libs
+      - name: Install FFmpeg
         run: |
-          sudo apt-get update -qq
           if ! command -v ffmpeg >/dev/null 2>&1; then
+            sudo apt-get update -qq
             sudo apt-get install -y -qq ffmpeg
           fi
-          if ! command -v google-chrome >/dev/null 2>&1 && ! command -v chromium-browser >/dev/null 2>&1 && ! command -v chromium >/dev/null 2>&1; then
-            sudo apt-get install -y -qq chromium-browser || sudo apt-get install -y -qq chromium
-          fi
-          sudo apt-get install -y -qq libx11-6 libxi6 libxxf86vm1 libxfixes3 libxrender1 libgl1 libsm6 libxkbcommon0 libegl1 libxext6 xz-utils
-
-      - name: Cache Blender 5.3.0 Linux headless
-        id: cache-blender
-        uses: actions/cache@v4
-        with:
-          path: .blender
-          key: blender-linux-5.3.0-x64
-
-      - name: Download Blender 5.3.0 Linux headless
-        if: steps.cache-blender.outputs.cache-hit != 'true'
-        run: |
-          mkdir -p .blender
-          curl -fsSL -o /tmp/blender.tar.xz "https://download.blender.org/release/Blender5.3/blender-5.3.0-linux-x64.tar.xz"
-          tar -xf /tmp/blender.tar.xz -C .blender --strip-components=1
-          rm -f /tmp/blender.tar.xz
-          ./.blender/blender --background --version
 
       - name: Setup Node.js 22
         uses: actions/setup-node@v4
@@ -128,13 +110,163 @@ jobs:
             }
           '
 
-      - name: Render video (Skia + Blender + Strict Free Mode)
+      - name: Run TTS & forced alignment prep
+        id: prep_out
+        env:
+          STRICT_FREE_MODE: "true"
+        run: |
+          node scripts/run_job.js "work/jobs/${{ inputs.job_id }}" --prep-only
+          HAS_BLENDER=$(node -e "const s=JSON.parse(require('fs').readFileSync('work/jobs/${{ inputs.job_id }}/prep_state.json','utf8')); console.log(Boolean(s.hasBlender));")
+          echo "has_blender=$HAS_BLENDER" >> "$GITHUB_OUTPUT"
+
+      - name: Upload prepped job workspace
+        uses: actions/upload-artifact@v4
+        with:
+          name: prep-${{ inputs.job_id }}
+          retention-days: 1
+          path: work/jobs/${{ inputs.job_id }}
+
+  render-blender-shards:
+    needs: prep
+    if: needs.prep.outputs.has_blender == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5]
+
+    steps:
+      - name: Checkout worker repository
+        uses: actions/checkout@v4
+
+      - name: Install headless Blender runtime libs
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libx11-6 libxi6 libxxf86vm1 libxfixes3 libxrender1 libgl1 libsm6 libxkbcommon0 libegl1 libxext6 xz-utils
+
+      - name: Cache Blender 5.3.0 Linux headless
+        id: cache-blender
+        uses: actions/cache@v4
+        with:
+          path: .blender
+          key: blender-linux-5.3.0-x64
+
+      - name: Download Blender 5.3.0 Linux headless
+        if: steps.cache-blender.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p .blender
+          curl -fsSL -o /tmp/blender.tar.xz "https://download.blender.org/release/Blender5.3/blender-5.3.0-linux-x64.tar.xz"
+          tar -xf /tmp/blender.tar.xz -C .blender --strip-components=1
+          rm -f /tmp/blender.tar.xz
+          ./.blender/blender --background --version
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - name: Install Node dependencies
+        run: npm ci
+
+      - name: Download prepped job workspace
+        uses: actions/download-artifact@v4
+        with:
+          name: prep-${{ inputs.job_id }}
+          path: work/jobs/${{ inputs.job_id }}
+
+      - name: Render Blender shard ${{ matrix.shard }}/6
+        env:
+          BLENDER_PATH: "${{ github.workspace }}/.blender/blender"
+        run: node scripts/run_job.js "work/jobs/${{ inputs.job_id }}" --blender-shard "${{ matrix.shard }}/6"
+
+      - name: Upload shard PNG frames
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: shard-${{ inputs.job_id }}-${{ matrix.shard }}
+          retention-days: 1
+          path: |
+            work/jobs/${{ inputs.job_id }}/scene_*_frames/*.png
+            work/jobs/${{ inputs.job_id }}/scene_*_blender_shard_*.log
+
+  assemble:
+    needs: [prep, render-blender-shards]
+    if: always() && needs.prep.result == 'success' && (needs.render-blender-shards.result == 'success' || needs.render-blender-shards.result == 'skipped')
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout worker repository
+        uses: actions/checkout@v4
+
+      - name: Install FFmpeg and Chromium (for three_d WebGL scenes)
+        run: |
+          sudo apt-get update -qq
+          if ! command -v ffmpeg >/dev/null 2>&1; then
+            sudo apt-get install -y -qq ffmpeg
+          fi
+          if ! command -v google-chrome >/dev/null 2>&1 && ! command -v chromium-browser >/dev/null 2>&1 && ! command -v chromium >/dev/null 2>&1; then
+            sudo apt-get install -y -qq chromium-browser || sudo apt-get install -y -qq chromium
+          fi
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - name: Install Node dependencies
+        run: npm ci
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Cache Python virtualenv
+        id: cache-venv
+        uses: actions/cache@v4
+        with:
+          path: .venv
+          key: venv-${{ runner.os }}-${{ hashFiles('requirements-worker.txt') }}
+
+      - name: Install Python dependencies
+        if: steps.cache-venv.outputs.cache-hit != 'true'
+        run: |
+          python -m venv .venv
+          .venv/bin/pip install --upgrade pip
+          .venv/bin/pip install -r requirements-worker.txt
+
+      - name: Download prepped job workspace
+        uses: actions/download-artifact@v4
+        with:
+          name: prep-${{ inputs.job_id }}
+          path: work/jobs/${{ inputs.job_id }}
+
+      - name: Download rendered Blender shard frames
+        if: needs.prep.outputs.has_blender == 'true'
+        uses: actions/download-artifact@v4
+        with:
+          pattern: shard-${{ inputs.job_id }}-*
+          path: work/jobs/${{ inputs.job_id }}
+          merge-multiple: true
+
+      - name: Verify merged frame count
+        if: needs.prep.outputs.has_blender == 'true'
+        run: ls -1 work/jobs/${{ inputs.job_id }}/scene_*_frames/*.png | wc -l
+
+      - name: Assemble video, burn captions, mix audio, and run QC
         env:
           STRICT_FREE_MODE: "true"
           CANVAS_ENGINE: "skia"
-          BLENDER_PATH: "${{ github.workspace }}/.blender/blender"
           FINAL_OUTPUT_DIR: "${{ github.workspace }}/work/final"
-        run: node scripts/run_job.js "work/jobs/${{ inputs.job_id }}"
+        run: node scripts/run_job.js "work/jobs/${{ inputs.job_id }}" --resume-after-prep
 
       - name: Upload final MP4, contact sheet, and QC artifacts
         if: always()
@@ -148,4 +280,4 @@ jobs:
             work/jobs/${{ inputs.job_id }}/qc-report.json
             work/jobs/${{ inputs.job_id }}/project_completed.json
             work/jobs/${{ inputs.job_id }}/worker.log
-            work/jobs/${{ inputs.job_id }}/scene_*_blender.log
+            work/jobs/${{ inputs.job_id }}/scene_*_blender*.log
