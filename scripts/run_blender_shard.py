@@ -63,6 +63,8 @@ def main() -> int:
             "out_frames_dir": str(out_frames_dir),
             "frame_start": f_start,
             "frame_end": f_end,
+            "shard_index": shard_idx,
+            "shard_total": shard_total,
             "engine_vid_scripts_dir": scripts_dir,
         }
         shard_meta_path.write_text(json.dumps(shard_meta, indent=2), encoding="utf-8")

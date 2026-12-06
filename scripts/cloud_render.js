@@ -86,7 +86,7 @@ function findFiles(dir, pred, out = []) {
   const { token, repo } = getGithubConfig();
   let runId = null;
   let runObj = null;
-  for (let tick = 0; tick < 120; tick++) {
+  for (let tick = 0; tick < 240; tick++) {
     await new Promise(r => setTimeout(r, tick === 0 ? 8000 : 20000));
     if (!runId) {
       const list = curlJson(token, `https://api.github.com/repos/${repo}/actions/runs?event=workflow_dispatch&per_page=10`);
