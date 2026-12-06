@@ -114,6 +114,7 @@ jobs:
         id: prep_out
         env:
           STRICT_FREE_MODE: "true"
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
         run: |
           node scripts/run_job.js "work/jobs/${{ inputs.job_id }}" --prep-only
           HAS_BLENDER=$(node -e "const s=JSON.parse(require('fs').readFileSync('work/jobs/${{ inputs.job_id }}/prep_state.json','utf8')); console.log(Boolean(s.hasBlender));")
@@ -130,13 +131,13 @@ jobs:
     needs: prep
     if: needs.prep.outputs.has_blender == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 35
     permissions:
       contents: read
     strategy:
       fail-fast: false
       matrix:
-        shard: [0, 1, 2, 3, 4, 5]
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
 
     steps:
       - name: Checkout worker repository
@@ -163,25 +164,16 @@ jobs:
           rm -f /tmp/blender.tar.xz
           ./.blender/blender --background --version
 
-      - name: Setup Node.js 22
-        uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-          cache: "npm"
-
-      - name: Install Node dependencies
-        run: npm ci
-
       - name: Download prepped job workspace
         uses: actions/download-artifact@v4
         with:
           name: prep-${{ inputs.job_id }}
           path: work/jobs/${{ inputs.job_id }}
 
-      - name: Render Blender shard ${{ matrix.shard }}/6
+      - name: Render Blender shard ${{ matrix.shard }}/12
         env:
           BLENDER_PATH: "${{ github.workspace }}/.blender/blender"
-        run: node scripts/run_job.js "work/jobs/${{ inputs.job_id }}" --blender-shard "${{ matrix.shard }}/6"
+        run: python3 scripts/run_blender_shard.py "work/jobs/${{ inputs.job_id }}" "${{ matrix.shard }}/12"
 
       - name: Upload shard PNG frames
         if: always()
@@ -264,7 +256,6 @@ jobs:
       - name: Assemble video, burn captions, mix audio, and run QC
         env:
           STRICT_FREE_MODE: "true"
-          CANVAS_ENGINE: "skia"
           FINAL_OUTPUT_DIR: "${{ github.workspace }}/work/final"
         run: node scripts/run_job.js "work/jobs/${{ inputs.job_id }}" --resume-after-prep
 

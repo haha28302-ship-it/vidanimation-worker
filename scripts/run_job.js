@@ -12,9 +12,8 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { spawn, execFileSync } = require('child_process');
-const { createCanvas } = require('@napi-rs/canvas');
 const { validateScene } = require('./validate_scene');
-const { isStrictFreeMode, getCanvasEngine, loadProjectEnv } = require('./config');
+const { isStrictFreeMode, loadProjectEnv } = require('./config');
 const { registerStudioFonts, compileScene, createSceneArg } = require('./scene_runtime');
 
 const IS_WIN = process.platform === 'win32';
@@ -188,6 +187,7 @@ function computeVoiceEnergy(wavPath, fps, frames) {
 }
 
 async function renderCanvasSceneSkia(jobDir, item, LW, LH, PW, PH, scale, fps, profile) {
+  const { createCanvas } = require('@napi-rs/canvas');
   const { sid, sc, words, dur, wavPath } = item;
   const outMp4 = path.join(jobDir, `scene_${sid}.mp4`);
   const frames = Math.ceil(dur * fps);
@@ -259,101 +259,6 @@ async function renderCanvasSceneSkia(jobDir, item, LW, LH, PW, PH, scale, fps, p
   const code = await new Promise(r => ff.on('close', r));
   if (code !== 0) throw new Error(`FFmpeg failed (${code}): ${ffErr.slice(-500)}`);
   return outMp4;
-}
-
-async function renderCanvasSceneChrome(browser, jobDir, item, LW, LH, PW, PH, scale, fps, profile) {
-  const { sid, sc, words, dur, wavPath } = item;
-  const outMp4 = path.join(jobDir, `scene_${sid}.mp4`);
-  const frames = Math.ceil(dur * fps);
-  if (frames > fps * 120) throw new Error(`Scene ${sid} exceeds max frames (${frames})`);
-
-  const page = await browser.newPage();
-  try {
-    await page.setRequestInterception(true);
-    page.on('request', r => (r.url().startsWith('data:') || r.url() === 'about:blank') ? r.continue() : r.abort());
-    await page.setViewport({ width: PW, height: PH });
-    await page.setContent(`<body style="margin:0"><canvas id="c" width="${PW}" height="${PH}"></canvas></body>`);
-    await page.evaluate((code, words, dur, lw) => {
-      window.__scene = new Function('return (' + code + ')')();
-      window.__ctx = document.getElementById('c').getContext('2d');
-      window.__sfxEvents = [];
-      window.__collecting = true;
-      window.__mk = (t) => ({
-        t,
-        dur,
-        p: Math.min(1, t / dur),
-        rand: (i) => { const x = Math.sin(i * 127.1 + 311.7) * 43758.5453; return x - Math.floor(x); },
-        caption: { text: words.map(w => w.text).join(' '), words, size: 44, maxWidth: Math.round(lw * 0.83) },
-        sfx: (name, time, gain = 1, pitch = 1) => {
-          if (window.__collecting) window.__sfxEvents.push({ name, time, gain, pitch });
-        }
-      });
-    }, sc.javascript_function, words, dur, LW);
-
-    const isPreview = profile === 'preview';
-    const ffPreset = isPreview ? 'veryfast' : 'medium';
-    const ffCrf = isPreview ? '23' : '18';
-
-    // Render frame 0 first so we collect sfxEvents before spawning FFmpeg
-    const frame0 = await page.evaluate((pw, ph, scScale) => {
-      window.__collecting = true;
-      const ctx = window.__ctx;
-      ctx.setTransform(1, 0, 0, 1, 0, 0);
-      ctx.clearRect(0, 0, pw, ph);
-      ctx.save();
-      ctx.scale(scScale, scScale);
-      window.__scene(window.__mk(0), ctx);
-      ctx.restore();
-      const dataUrl = document.getElementById('c').toDataURL('image/png');
-      return { b64: dataUrl.split(',')[1], sfx: window.__sfxEvents };
-    }, PW, PH, scale);
-
-    let sceneAudio = wavPath;
-    if (frame0.sfx && frame0.sfx.length > 0) {
-      const sfxJson = path.join(jobDir, `scene_${sid}_sfx.json`);
-      const mixedWav = path.join(jobDir, `scene_${sid}_mixed.wav`);
-      fs.writeFileSync(sfxJson, JSON.stringify(frame0.sfx, null, 2), 'utf8');
-      execFileSync(PYTHON, [AUDIO_MIX_PY, 'scene-sfx', wavPath, sfxJson, String(dur), mixedWav], { stdio: 'pipe', windowsHide: true });
-      sceneAudio = mixedWav;
-    }
-
-    const ff = spawn(FFMPEG, [
-      '-y', '-f', 'image2pipe', '-vcodec', 'png', '-framerate', String(fps), '-i', '-', '-i', sceneAudio,
-      '-vf', 'format=yuv420p', '-r', String(fps),
-      '-c:v', 'libx264', '-preset', ffPreset, '-crf', ffCrf, '-pix_fmt', 'yuv420p',
-      '-c:a', 'aac', '-b:a', '192k', '-af', 'apad', '-t', String(dur), '-movflags', '+faststart', outMp4
-    ], { stdio: ['pipe', 'ignore', 'pipe'], windowsHide: true });
-
-    let ffErr = '';
-    ff.stderr.on('data', d => { ffErr += d.toString(); });
-
-    if (!ff.stdin.write(Buffer.from(frame0.b64, 'base64'))) {
-      await new Promise(r => ff.stdin.once('drain', r));
-    }
-
-    for (let i = 1; i < frames; i++) {
-      const b64 = await page.evaluate((t, pw, ph, scScale) => {
-        window.__collecting = false;
-        const ctx = window.__ctx;
-        ctx.setTransform(1, 0, 0, 1, 0, 0);
-        ctx.clearRect(0, 0, pw, ph);
-        ctx.save();
-        ctx.scale(scScale, scScale);
-        window.__scene(window.__mk(t), ctx);
-        ctx.restore();
-        return document.getElementById('c').toDataURL('image/png').split(',')[1];
-      }, i / fps, PW, PH, scale);
-      if (!ff.stdin.write(Buffer.from(b64, 'base64'))) {
-        await new Promise(r => ff.stdin.once('drain', r));
-      }
-    }
-    ff.stdin.end();
-    const code = await new Promise(r => ff.on('close', r));
-    if (code !== 0) throw new Error(`FFmpeg failed (${code}): ${ffErr.slice(-500)}`);
-    return outMp4;
-  } finally {
-    await page.close();
-  }
 }
 
 async function renderThreeDScene(browser, jobDir, item, LW, LH, PW, PH, scale, fps, profile) {
@@ -816,7 +721,11 @@ function mixSceneExplicitSfx(jobDir, sid, wavPath, sfxList, dur) {
 async function spawnBlenderAsync(blenderBin, args, logPath, isLocalWin) {
   const logStream = fs.createWriteStream(logPath, { flags: 'w' });
   await new Promise((resolve, reject) => {
-    const child = spawn(blenderBin, args, { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
+    const childEnv = {
+      ...process.env,
+      PYTHONPATH: __dirname + (process.env.PYTHONPATH ? path.delimiter + process.env.PYTHONPATH : '')
+    };
+    const child = spawn(blenderBin, args, { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true, env: childEnv });
     if (isLocalWin && child.pid) {
       try {
         os.setPriority(child.pid, os.constants.priority.PRIORITY_BELOW_NORMAL);
@@ -885,6 +794,7 @@ function prepareBlenderSceneFiles(jobDir, item, PW, PH, fps, project) {
   const metaPath = path.join(jobDir, `scene_${sid}_blender_meta.json`);
   const meta = {
     scene_id: sid,
+    engine_vid_scripts_dir: __dirname,
     width: renderW,
     height: renderH,
     target_width: PW,
@@ -1003,11 +913,13 @@ async function renderBlenderScene(jobDir, item, PW, PH, fps, profile, project, c
   }
 
   const framePattern = path.join(outFramesDir, 'frame_%05d.png');
+  const rawPreset = (sc.caption_style || captionStyle) && (sc.caption_style || captionStyle) !== 'none' ? 'veryfast' : ffPreset;
+  const rawCrf = (sc.caption_style || captionStyle) && (sc.caption_style || captionStyle) !== 'none' ? '12' : ffCrf;
   execFileSync(FFMPEG, [
     '-y', '-framerate', String(fps), '-start_number', '0', '-i', framePattern, '-i', sceneAudio,
     '-vf', `scale=${PW}:${PH}:flags=lanczos:force_original_aspect_ratio=increase,crop=${PW}:${PH},fps=${fps},format=yuv420p`,
     '-t', String(dur),
-    '-c:v', 'libx264', '-preset', ffPreset, '-crf', ffCrf, '-pix_fmt', 'yuv420p',
+    '-c:v', 'libx264', '-preset', rawPreset, '-crf', rawCrf, '-pix_fmt', 'yuv420p',
     '-c:a', 'aac', '-b:a', ffAudioBitrate, '-ar', '48000', '-af', 'apad', '-movflags', '+faststart', rawMp4
   ], { stdio: 'pipe', windowsHide: true });
   const captioned = maybeBurnSceneCaptions(jobDir, sid, rawMp4, wordsPath, sc.caption_style || captionStyle, fps);
@@ -1177,10 +1089,12 @@ function renderImageMotionScene(jobDir, item, PW, PH, fps, aspectRatio, captionS
     throw new Error(`Scene ${sid} (image_motion) requires local image_path (paid image_prompt is disabled in STRICT_FREE_MODE).`);
   }
   const sceneAudio = mixSceneExplicitSfx(jobDir, sid, wavPath, sc.sfx, dur);
+  const moveMode = sc.camera_move || 'zoom_in';
   execFileSync(PYTHON, [
     POSTPROCESS_PY, 'image-motion',
     '-i', imgPath, '-o', rawMp4,
     '--duration', String(dur), '--width', String(PW), '--height', String(PH), '--fps', String(fps),
+    '--move', moveMode,
     '--audio', sceneAudio
   ], { stdio: 'pipe', windowsHide: true });
   const captioned = maybeBurnSceneCaptions(jobDir, sid, rawMp4, wordsPath, sc.caption_style || captionStyle, fps);
@@ -1215,6 +1129,7 @@ function renderAiVideoScene(jobDir, item, PW, PH, fps, aspectRatio, captionStyle
 }
 
 function renderBoilingTitleScene(jobDir, item, PW, PH, fps) {
+  const { createCanvas } = require('@napi-rs/canvas');
   const { sid, sc, dur, wavPath } = item;
   const outMp4 = path.join(jobDir, `scene_${sid}.mp4`);
   const silentMp4 = path.join(jobDir, `scene_${sid}_boil_silent.mp4`);
@@ -1438,8 +1353,8 @@ function runQc(mp4Path, expectedW, expectedH, expectedFps) {
   const PH = rawPH % 2 === 0 ? rawPH : rawPH + 1;
   const fps = (project.output && project.output.fps) || (profile === 'preview' ? 15 : 30);
   const scenes = (project.script && project.script.scenes) || [];
-  const voiceEngine = (project.style && project.style.voice_engine) || (project.voice && project.voice.engine) || 'piper';
-  const voiceId = (project.style && project.style.voice_id) || (project.voice && project.voice.voice_id) || (voiceEngine === 'edge_tts' ? 'id-ID-GadisNeural' : 'id_ID-news_tts-medium');
+  const voiceEngine = (project.style && project.style.voice_engine) || (project.voice && project.voice.engine) || 'edge_tts';
+  const voiceId = (project.style && project.style.voice_id) || (project.voice && project.voice.voice_id) || (voiceEngine === 'edge_tts' ? 'id-ID-GadisNeural' : (voiceEngine === 'gemini_tts' ? 'Puck' : 'id_ID-news_tts-medium'));
   const voiceRate = (project.style && project.style.voice_rate) || '+0%';
   const voicePitch = (project.style && project.style.voice_pitch) || '+0Hz';
   const voiceStylePrompt = (project.style && project.style.voice_style_prompt) || '';
@@ -1607,15 +1522,13 @@ function runQc(mp4Path, expectedW, expectedH, expectedFps) {
     }
   }
 
-  const hasCanvas = sceneOutputs.some(item => !item.sc.type || item.sc.type === 'canvas');
   const hasThreeD = sceneOutputs.some(item => item.sc.type === 'three_d' || item.sc.type === 'deep_3d_html');
   const hasBlender = sceneOutputs.some(item => item.sc.type === 'blender_py');
-  const canvasEngine = getCanvasEngine();
   const concurrency = hasBlender ? 1 : Math.min(sceneOutputs.length, Math.max(1, Number(project.output && project.output.concurrency) || 2));
-  writeStatus(jobDir, { state: 'rendering', progress: `Rendering ${sceneOutputs.length} scene(s) (${canvasEngine}${hasThreeD ? '+three_d' : ''}${hasBlender ? '+blender_py' : ''}, concurrency=${concurrency})` });
+  writeStatus(jobDir, { state: 'rendering', progress: `Rendering ${sceneOutputs.length} scene(s) (skia${hasThreeD ? '+three_d' : ''}${hasBlender ? '+blender_py' : ''}, concurrency=${concurrency})` });
 
   let browser = null;
-  if (hasThreeD || (hasCanvas && canvasEngine === 'chrome')) {
+  if (hasThreeD) {
     const puppeteer = require('puppeteer-core');
     const launchArgs = ['--no-sandbox', '--disable-setuid-sandbox', '--enable-webgl', '--ignore-gpu-blocklist'];
     if (process.platform !== 'win32' || process.env.CI === 'true' || process.env.VIDANIMATION_SWIFTSHADER === '1') {
@@ -1644,9 +1557,6 @@ function runQc(mp4Path, expectedW, expectedH, expectedFps) {
       }
       if (sType === 'ai_video') {
         return renderAiVideoScene(jobDir, item, PW, PH, fps, aspectRatio, captionStyle, profile);
-      }
-      if (canvasEngine === 'chrome') {
-        return renderCanvasSceneChrome(browser, jobDir, item, LW, LH, PW, PH, scale, fps, profile);
       }
       return renderCanvasSceneSkia(jobDir, item, LW, LH, PW, PH, scale, fps, profile);
     });
@@ -1732,7 +1642,9 @@ function runQc(mp4Path, expectedW, expectedH, expectedFps) {
     if (fs.existsSync(visualQaJson)) {
       qcReport.visual_qa = JSON.parse(fs.readFileSync(visualQaJson, 'utf8'));
     }
-  } catch (_) {}
+  } catch (qaErr) {
+    qcReport.visual_qa_error = String(qaErr.message || qaErr).slice(0, 300);
+  }
   const qcPath = path.join(jobDir, 'qc-report.json');
   fs.writeFileSync(qcPath, JSON.stringify(qcReport, null, 2), 'utf8');
 

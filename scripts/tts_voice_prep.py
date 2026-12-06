@@ -1,6 +1,5 @@
-"""Prepare external human/Gemini Speech audio or optional local expressive neural TTS."""
+"""Prepare external human/Gemini Speech audio for engine-vid."""
 import argparse
-import importlib.util
 import os
 from pathlib import Path
 import subprocess
@@ -42,35 +41,14 @@ def cmd_prepare_external(args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_synth_local(args: argparse.Namespace) -> int:
-    engine = args.engine.strip().lower()
-    out_wav = Path(args.out_wav)
-    out_wav.parent.mkdir(parents=True, exist_ok=True)
-    mod_map = {"kokoro": "kokoro", "f5_tts": "f5_tts", "chatterbox": "chatterbox"}
-    pkg = mod_map.get(engine, engine)
-    if importlib.util.find_spec(pkg) is None:
-        raise RuntimeError(
-            f"Optional local neural TTS engine '{engine}' is not installed in .venv. "
-            f"Install '{pkg}' in D:\\AG\\01_Projects\\engine-vid\\.venv or pass sc.voice_path / edge_tts."
-        )
-    raise RuntimeError(f"Local neural TTS engine '{engine}' hook requires model weights configuration.")
-
-
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Prepare external narration audio or run optional local neural TTS.")
+    parser = argparse.ArgumentParser(description="Prepare external narration audio for engine-vid.")
     sub = parser.add_subparsers(dest="command", required=True)
 
     p_ext = sub.add_parser("prepare-external")
     p_ext.add_argument("in_audio")
     p_ext.add_argument("out_wav")
     p_ext.set_defaults(func=cmd_prepare_external)
-
-    p_loc = sub.add_parser("synth-local")
-    p_loc.add_argument("engine")
-    p_loc.add_argument("text")
-    p_loc.add_argument("out_wav")
-    p_loc.add_argument("--ref-voice", default=None)
-    p_loc.set_defaults(func=cmd_synth_local)
 
     args = parser.parse_args()
     return args.func(args)

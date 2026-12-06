@@ -43,12 +43,6 @@ function getRenderBackend() {
   return v === 'github' ? 'github' : 'local';
 }
 
-function getCanvasEngine() {
-  loadProjectEnv();
-  const v = (process.env.CANVAS_ENGINE || 'skia').trim().toLowerCase();
-  return v === 'chrome' ? 'chrome' : 'skia';
-}
-
 function getGithubConfig() {
   loadProjectEnv();
   return {
@@ -65,6 +59,5 @@ module.exports = {
   loadProjectEnv,
   isStrictFreeMode,
   getRenderBackend,
-  getCanvasEngine,
   getGithubConfig
 };

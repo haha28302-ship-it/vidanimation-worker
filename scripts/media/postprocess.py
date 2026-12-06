@@ -72,75 +72,6 @@ def cmd_finish(args: argparse.Namespace) -> int:
     return 0
 
 
-def _probe_dur(mp4_path: Path) -> float:
-    try:
-        raw = subprocess.check_output(
-            [FFPROBE, "-v", "error", "-show_entries", "format=duration", "-of", "default=noprint_wrappers=1:nokey=1", str(mp4_path)],
-            text=True,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        ).strip()
-        return max(0.5, float(raw))
-    except Exception:
-        return 2.0
-
-
-def cmd_contact_sheet(args: argparse.Namespace) -> int:
-    out_path = Path(args.output)
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    scenes = [Path(p) for p in args.scenes if Path(p).exists()]
-    if not scenes:
-        raise ValueError("No valid scene MP4s provided for contact sheet.")
-
-    tile_w = args.tile_width
-    cols = 3  # Start, Mid, End per scene row
-    rows = len(scenes)
-
-    tiles: list[Image.Image] = []
-    with tempfile.TemporaryDirectory() as tmp:
-        tmp_dir = Path(tmp)
-        for idx, sc_path in enumerate(scenes, start=1):
-            dur = _probe_dur(sc_path)
-            stamps = [
-                ("Start", min(0.35, dur * 0.15)),
-                ("Mid", dur * 0.50),
-                ("End", max(0.1, dur - 0.35)),
-            ]
-            for tag, ts in stamps:
-                frame_png = tmp_dir / f"tile_{idx:02d}_{tag}.png"
-                run_ffmpeg([
-                    "-ss", f"{ts:.3f}", "-i", str(sc_path),
-                    "-vframes", "1", "-vf", f"scale={tile_w}:-1",
-                    str(frame_png),
-                ])
-                if not frame_png.exists():
-                    run_ffmpeg([
-                        "-i", str(sc_path),
-                        "-vframes", "1", "-vf", f"scale={tile_w}:-1",
-                        str(frame_png),
-                    ])
-                im = Image.open(frame_png).convert("RGB")
-                draw = ImageDraw.Draw(im)
-                label = f"S{idx} {tag}"
-                draw.rectangle([8, 8, 8 + len(label) * 8 + 14, 32], fill=(10, 15, 25))
-                draw.text((15, 13), label, fill=(248, 250, 252))
-                tiles.append(im)
-
-    tile_h = max(im.height for im in tiles)
-    gap = 10
-    sheet_w = cols * tile_w + (cols + 1) * gap
-    sheet_h = rows * tile_h + (rows + 1) * gap
-    sheet = Image.new("RGB", (sheet_w, sheet_h), (15, 23, 42))
-    for i, im in enumerate(tiles):
-        r, c = divmod(i, cols)
-        x = gap + c * (tile_w + gap)
-        y = gap + r * (tile_h + gap)
-        sheet.paste(im, (x, y))
-
-    sheet.save(out_path, format="PNG")
-    print(str(out_path))
-    return 0
-
-
 def cmd_image_motion(args: argparse.Namespace) -> int:
     in_img = Path(args.input)
     out_path = Path(args.output)
@@ -148,12 +79,22 @@ def cmd_image_motion(args: argparse.Namespace) -> int:
 
     frames = max(1, int(round(args.duration * args.fps)))
     w, h = args.width, args.height
-    # Smooth Ken Burns zoom-in from 1.0 to 1.08 centered
-    zoom_expr = f"1.0+0.08*(on/{frames})"
+    move = getattr(args, "move", "zoom_in") or "zoom_in"
+    t_expr = f"(on/{frames})"
+    if move == "zoom_out":
+        z_expr, x_expr, y_expr = f"1.10-0.08*{t_expr}", "iw/2-(iw/zoom/2)", "ih/2-(ih/zoom/2)"
+    elif move == "pan_left":
+        z_expr, x_expr, y_expr = "1.08", f"(iw-iw/zoom)*(1.0-{t_expr})", "ih/2-(ih/zoom/2)"
+    elif move == "pan_right":
+        z_expr, x_expr, y_expr = "1.08", f"(iw-iw/zoom)*{t_expr}", "ih/2-(ih/zoom/2)"
+    elif move == "tilt_up":
+        z_expr, x_expr, y_expr = "1.08", "iw/2-(iw/zoom/2)", f"(ih-ih/zoom)*(1.0-{t_expr})"
+    else:
+        z_expr, x_expr, y_expr = f"1.0+0.08*{t_expr}", "iw/2-(iw/zoom/2)", "ih/2-(ih/zoom/2)"
     vf = (
         f"scale={w*2}:{h*2}:force_original_aspect_ratio=increase,"
         f"crop={w*2}:{h*2},"
-        f"zoompan=z='{zoom_expr}':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)'"
+        f"zoompan=z='{z_expr}':x='{x_expr}':y='{y_expr}'"
         f":d={frames}:s={w}x{h}:fps={args.fps},"
         f"format=yuv420p"
     )
@@ -166,75 +107,6 @@ def cmd_image_motion(args: argparse.Namespace) -> int:
         ffmpeg_args.extend(["-c:a", "aac", "-b:a", "192k", "-af", "apad"])
     ffmpeg_args.extend(["-movflags", "+faststart", str(out_path)])
     run_ffmpeg(ffmpeg_args)
-    print(str(out_path))
-    return 0
-
-
-def _probe_dur(mp4_path: Path) -> float:
-    try:
-        raw = subprocess.check_output(
-            [FFPROBE, "-v", "error", "-show_entries", "format=duration", "-of", "default=noprint_wrappers=1:nokey=1", str(mp4_path)],
-            text=True,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        ).strip()
-        return max(0.5, float(raw))
-    except Exception:
-        return 2.0
-
-
-def cmd_contact_sheet(args: argparse.Namespace) -> int:
-    out_path = Path(args.output)
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    scenes = [Path(p) for p in args.scenes if Path(p).exists()]
-    if not scenes:
-        raise ValueError("No valid scene MP4s provided for contact sheet.")
-
-    tile_w = args.tile_width
-    cols = 3  # Start, Mid, End per scene row
-    rows = len(scenes)
-
-    tiles: list[Image.Image] = []
-    with tempfile.TemporaryDirectory() as tmp:
-        tmp_dir = Path(tmp)
-        for idx, sc_path in enumerate(scenes, start=1):
-            dur = _probe_dur(sc_path)
-            stamps = [
-                ("Start", min(0.35, dur * 0.15)),
-                ("Mid", dur * 0.50),
-                ("End", max(0.1, dur - 0.35)),
-            ]
-            for tag, ts in stamps:
-                frame_png = tmp_dir / f"tile_{idx:02d}_{tag}.png"
-                run_ffmpeg([
-                    "-ss", f"{ts:.3f}", "-i", str(sc_path),
-                    "-vframes", "1", "-vf", f"scale={tile_w}:-1",
-                    str(frame_png),
-                ])
-                if not frame_png.exists():
-                    run_ffmpeg([
-                        "-i", str(sc_path),
-                        "-vframes", "1", "-vf", f"scale={tile_w}:-1",
-                        str(frame_png),
-                    ])
-                im = Image.open(frame_png).convert("RGB")
-                draw = ImageDraw.Draw(im)
-                label = f"S{idx} {tag}"
-                draw.rectangle([8, 8, 8 + len(label) * 8 + 14, 32], fill=(10, 15, 25))
-                draw.text((15, 13), label, fill=(248, 250, 252))
-                tiles.append(im)
-
-    tile_h = max(im.height for im in tiles)
-    gap = 10
-    sheet_w = cols * tile_w + (cols + 1) * gap
-    sheet_h = rows * tile_h + (rows + 1) * gap
-    sheet = Image.new("RGB", (sheet_w, sheet_h), (15, 23, 42))
-    for i, im in enumerate(tiles):
-        r, c = divmod(i, cols)
-        x = gap + c * (tile_w + gap)
-        y = gap + r * (tile_h + gap)
-        sheet.paste(im, (x, y))
-
-    sheet.save(out_path, format="PNG")
     print(str(out_path))
     return 0
 
@@ -253,11 +125,13 @@ def cmd_boiling_title(args: argparse.Namespace) -> int:
         if len(frames) == 1:
             base = Image.open(frames[0]).convert("RGB").resize((w, h))
             arr = np.array(base)
+            padded = np.pad(arr, ((3, 3), (3, 3), (0, 0)), mode="edge")
             rng = np.random.default_rng(42)
             for i in range(4):
                 dx = int(rng.integers(-2, 3))
                 dy = int(rng.integers(-2, 3))
-                shifted = np.roll(arr, shift=(dy, dx), axis=(0, 1))
+                y0, x0 = 3 + dy, 3 + dx
+                shifted = padded[y0:y0 + h, x0:x0 + w]
                 p = tmp_dir / f"frame_{i:03d}.png"
                 Image.fromarray(shifted).save(p)
                 seq_paths.append(p)
@@ -306,18 +180,17 @@ def cmd_contact_sheet(args: argparse.Namespace) -> int:
         raise ValueError("No valid scene MP4s provided for contact sheet.")
 
     tile_w = args.tile_width
-    cols = 3  # Start, Mid, End per scene row
-    rows = len(scenes)
+    cols = max(1, int(getattr(args, "cols", 4) or 4))
 
     tiles: list[Image.Image] = []
     with tempfile.TemporaryDirectory() as tmp:
         tmp_dir = Path(tmp)
         for idx, sc_path in enumerate(scenes, start=1):
             dur = _probe_dur(sc_path)
+            n_samples = min(6, max(3, int(round(dur / 1.5)) + 1))
             stamps = [
-                ("Start", min(0.35, dur * 0.15)),
-                ("Mid", dur * 0.50),
-                ("End", max(0.1, dur - 0.35)),
+                (f"{(k / (n_samples - 1)) * dur:.1f}s", min(max(0.05, dur - 0.1), (k / (n_samples - 1)) * dur))
+                for k in range(n_samples)
             ]
             for tag, ts in stamps:
                 frame_png = tmp_dir / f"tile_{idx:02d}_{tag}.png"
@@ -339,6 +212,7 @@ def cmd_contact_sheet(args: argparse.Namespace) -> int:
                 draw.text((15, 13), label, fill=(248, 250, 252))
                 tiles.append(im)
 
+    rows = max(1, (len(tiles) + cols - 1) // cols)
     tile_h = max(im.height for im in tiles)
     gap = 10
     sheet_w = cols * tile_w + (cols + 1) * gap
@@ -378,6 +252,7 @@ def main() -> int:
     p_im.add_argument("--width", type=int, default=1080)
     p_im.add_argument("--height", type=int, default=1920)
     p_im.add_argument("--fps", type=int, default=30)
+    p_im.add_argument("--move", choices=["zoom_in", "zoom_out", "pan_left", "pan_right", "tilt_up"], default="zoom_in")
     p_im.add_argument("--audio", default=None)
     p_im.set_defaults(func=cmd_image_motion)
 
