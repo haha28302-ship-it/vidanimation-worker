@@ -1,4 +1,4 @@
-"""Procedural SFX synthesizer, multi-mood BGM generator, and sidechain audio mixer for vidanimation."""
+"""Procedural & library-backed SFX synthesizer, multi-mood 48kHz stereo BGM generator, and sidechain audio mixer for engine-vid."""
 
 import argparse
 import json
@@ -12,7 +12,10 @@ import numpy as np
 from scipy import signal
 
 FFMPEG = os.environ.get("FFMPEG_PATH", "ffmpeg")
-SR = 24000
+SR = 48000
+AUDIO_LIB_ROOT = Path(os.environ.get("AUDIO_LIBRARY_DIR", r"D:\AG\03_Resources\Audio-Library"))
+ASSETS_DIR = Path(__file__).resolve().parent.parent / "assets"
+AUDIO_EXTS = (".wav", ".mp3", ".m4a", ".ogg", ".flac")
 
 
 def read_wav_mono(path: Path) -> tuple[np.ndarray, int]:
@@ -43,6 +46,51 @@ def write_wav_mono(path: Path, arr: np.ndarray, sr: int = SR) -> None:
         w.writeframes(pcm.tobytes())
 
 
+def write_wav_stereo(path: Path, arr: np.ndarray, sr: int = SR) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if arr.ndim == 1:
+        arr = np.stack([arr, arr], axis=1)
+    clipped = np.clip(arr, -1.0, 1.0)
+    pcm = (clipped * 32767.0).astype(np.int16)
+    with wave.open(str(path), "wb") as w:
+        w.setnchannels(2)
+        w.setsampwidth(2)
+        w.setframerate(sr)
+        w.writeframes(pcm.tobytes())
+
+
+def _find_library_audio(subdir: str, name: str) -> Path | None:
+    stem = (name or "").strip().lower()
+    if not stem:
+        return None
+    for base in (AUDIO_LIB_ROOT / subdir, ASSETS_DIR / subdir):
+        if not base.exists():
+            continue
+        for ext in AUDIO_EXTS:
+            cand = base / f"{stem}{ext}"
+            if cand.exists() and cand.stat().st_size > 128:
+                return cand
+    return None
+
+
+def _decode_audio_ffmpeg(path: Path, channels: int = 1, sr: int = SR, duration: float | None = None, loop: bool = False) -> np.ndarray:
+    cmd = [FFMPEG, "-y", "-hide_banner", "-loglevel", "error"]
+    if loop:
+        cmd.extend(["-stream_loop", "-1"])
+    cmd.extend(["-i", str(path)])
+    if duration is not None:
+        cmd.extend(["-t", str(duration)])
+    cmd.extend(["-ac", str(channels), "-ar", str(sr), "-f", "f32le", "pipe:1"])
+    res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    if res.returncode != 0 or not res.stdout:
+        raise RuntimeError(f"FFmpeg decode failed for {path}: {res.stderr.decode('utf-8', 'ignore')[:200]}")
+    arr = np.frombuffer(res.stdout, dtype=np.float32).copy()
+    if channels > 1:
+        n_frames = len(arr) // channels
+        arr = arr[: n_frames * channels].reshape(n_frames, channels)
+    return arr
+
+
 def _env(n: int, a: float = 0.004, d: float = 0.3, sr: int = SR) -> np.ndarray:
     t = np.arange(n, dtype=np.float32) / sr
     return (np.minimum(1.0, t / max(1e-4, a)) * np.exp(-t / max(1e-4, d))).astype(np.float32)
@@ -59,33 +107,50 @@ def _tone(freq: float, dur: float, kind: str = "marimba", vel: float = 1.0, sr: 
     n = max(1, int(dur * sr))
     t = np.arange(n, dtype=np.float32) / sr
     if kind == "marimba":
-        s = np.sin(2 * np.pi * freq * t) + 0.25 * np.sin(2 * np.pi * 4 * freq * t) * np.exp(-t / 0.05)
-        e = _env(n, 0.003, 0.26, sr)
+        s = np.sin(2 * np.pi * freq * t) + 0.22 * np.sin(2 * np.pi * 4 * freq * t) * np.exp(-t / 0.05)
+        e = _env(n, 0.003, 0.28, sr)
     elif kind == "epiano":
-        s = np.sin(2 * np.pi * freq * t) + 0.3 * np.sin(2 * np.pi * 2 * freq * t) * np.exp(-t / 0.4)
-        e = _env(n, 0.01, 0.7, sr)
+        s = (
+            np.sin(2 * np.pi * freq * t)
+            + 0.28 * np.sin(2 * np.pi * 2.001 * freq * t) * np.exp(-t / 0.45)
+            + 0.12 * np.sin(2 * np.pi * 3.002 * freq * t) * np.exp(-t / 0.22)
+        )
+        e = _env(n, 0.012, 0.78, sr)
     elif kind == "musicbox":
         s = (
             np.sin(2 * np.pi * freq * t)
-            + 0.35 * np.sin(2 * np.pi * 2.76 * freq * t) * np.exp(-t / 0.15)
-            + 0.15 * np.sin(2 * np.pi * 5.4 * freq * t) * np.exp(-t / 0.07)
+            + 0.30 * np.sin(2 * np.pi * 2.76 * freq * t) * np.exp(-t / 0.16)
+            + 0.12 * np.sin(2 * np.pi * 5.4 * freq * t) * np.exp(-t / 0.08)
         )
-        e = _env(n, 0.002, 0.9, sr)
+        e = _env(n, 0.003, 0.95, sr)
     elif kind == "piano":
-        s = np.sin(2 * np.pi * freq * t) + 0.4 * np.sin(2 * np.pi * 2 * freq * t) * np.exp(-t / 0.5) + 0.2 * np.sin(2 * np.pi * 3 * freq * t) * np.exp(-t / 0.3)
-        e = _env(n, 0.004, 1.0, sr)
+        s = (
+            np.sin(2 * np.pi * freq * t)
+            + 0.38 * np.sin(2 * np.pi * 2 * freq * t) * np.exp(-t / 0.52)
+            + 0.18 * np.sin(2 * np.pi * 3 * freq * t) * np.exp(-t / 0.30)
+        )
+        e = _env(n, 0.005, 1.05, sr)
     elif kind == "pizz":
-        s = np.sin(2 * np.pi * freq * t) + 0.3 * np.sin(2 * np.pi * 3 * freq * t) * np.exp(-t / 0.03)
-        e = _env(n, 0.002, 0.09, sr)
+        s = np.sin(2 * np.pi * freq * t) + 0.26 * np.sin(2 * np.pi * 3 * freq * t) * np.exp(-t / 0.035)
+        e = _env(n, 0.002, 0.11, sr)
     else:
-        s = np.sin(2 * np.pi * freq * t) + 0.5 * np.sin(2 * np.pi * 2 * freq * t) * np.exp(-t / 0.1)
-        e = _env(n, 0.002, 0.16, sr)
+        s = np.sin(2 * np.pi * freq * t) + 0.4 * np.sin(2 * np.pi * 2 * freq * t) * np.exp(-t / 0.12)
+        e = _env(n, 0.003, 0.18, sr)
     return (s * e * vel).astype(np.float32)
 
 
 def synth_sfx(name: str, pitch: float = 1.0, sr: int = SR) -> np.ndarray:
-    """Synthesize a clean, royalty-free procedural SFX waveform (15+ cues)."""
+    """Load real SFX from Audio-Library/assets if present, else synthesize at 48kHz."""
     cue = (name or "pop").strip().lower()
+    lib_file = _find_library_audio("sfx", cue)
+    if lib_file is not None:
+        try:
+            arr = _decode_audio_ffmpeg(lib_file, channels=1, sr=sr)
+            if len(arr) > 0:
+                return arr
+        except Exception:
+            pass
+
     p = float(np.clip(pitch, 0.5, 2.0))
     rng = np.random.default_rng(abs(hash(cue)) % (2**31))
 
@@ -109,13 +174,13 @@ def synth_sfx(name: str, pitch: float = 1.0, sr: int = SR) -> np.ndarray:
         return (wave_s * env * 0.55).astype(np.float32)
 
     if any(k in cue for k in ("impact", "hit", "thud", "boom", "slam")):
-        dur = 0.30
+        dur = 0.32
         n = int(dur * sr)
         t = np.linspace(0, dur, n, endpoint=False)
-        f0, f1 = 150.0 * p, 44.0 * p
+        f0, f1 = 150.0 * p, 42.0 * p
         freq = f1 + (f0 - f1) * np.exp(-t * 18.0)
         phase = 2 * np.pi * np.cumsum(freq) / sr
-        punch = np.sin(phase) * np.exp(-t * 10.0)
+        punch = np.sin(phase) * np.exp(-t * 9.5)
         click = rng.normal(0, 0.3, n) * np.exp(-t * 60.0)
         return (punch * 0.85 + click * 0.35).astype(np.float32)
 
@@ -166,7 +231,7 @@ def synth_sfx(name: str, pitch: float = 1.0, sr: int = SR) -> np.ndarray:
                 s[idx : idx + m] += beep[:m]
         return s
 
-    if any(k in cue for k in ("kilat", "flash", "zap")):
+    if any(k in cue for k in ("kilat", "flash", "zap", "glitch")):
         n = int(0.20 * sr)
         noise = rng.normal(0, 1, n).astype(np.float32)
         sos = signal.butter(2, [2000, 7800], btype="bandpass", fs=sr, output="sos")
@@ -205,7 +270,6 @@ def synth_sfx(name: str, pitch: float = 1.0, sr: int = SR) -> np.ndarray:
         env = (1.0 - np.exp(-t * 180.0)) * np.exp(-t * 7.5)
         return (bell * env * 0.6).astype(np.float32)
 
-    # Default: crisp UI pop / blip
     dur = 0.085
     n = int(dur * sr)
     t = np.linspace(0, dur, n, endpoint=False)
@@ -219,21 +283,35 @@ def _hz(midi: int) -> float:
     return 440.0 * (2.0 ** ((midi - 69) / 12.0))
 
 
-def _pad(chord: list[int], dur: float, vel: float = 0.14) -> np.ndarray:
+def _pad_stereo(chord: list[int], dur: float, vel: float = 0.14) -> np.ndarray:
     n = max(1, int(dur * SR))
     t = np.arange(n, dtype=np.float32) / SR
-    s = sum(np.sin(2 * np.pi * _hz(m) * t) + 0.25 * np.sin(2 * np.pi * _hz(m) * 2.002 * t) for m in chord)
+    left = np.zeros(n, dtype=np.float32)
+    right = np.zeros(n, dtype=np.float32)
+    for idx, m in enumerate(chord):
+        f = _hz(m)
+        det = 1.0 + (0.0022 if idx % 2 == 0 else -0.0022)
+        left += np.sin(2 * np.pi * f * t) + 0.22 * np.sin(2 * np.pi * f * 2.0 * det * t)
+        right += np.sin(2 * np.pi * f * det * t) + 0.22 * np.sin(2 * np.pi * f * 2.0 * t)
     e = np.minimum(1.0, t / 0.5) * np.minimum(1.0, (dur - t) / 0.5)
-    return (s * e * vel / max(1, len(chord))).astype(np.float32)
+    scale = e * vel / max(1, len(chord))
+    return np.stack([left * scale, right * scale], axis=1).astype(np.float32)
 
 
-def _put(out: np.ndarray, seg: np.ndarray, t_sec: float) -> None:
+def _put_stereo(out: np.ndarray, seg: np.ndarray, t_sec: float, pan: float = 0.0) -> None:
     a = int(t_sec * SR)
     if a < 0 or a >= len(out):
         return
     m = min(len(seg), len(out) - a)
-    if m > 0:
+    if m <= 0:
+        return
+    if seg.ndim == 2:
         out[a : a + m] += seg[:m]
+    else:
+        g_l = float(np.sqrt(0.5 * (1.0 - np.clip(pan, -0.8, 0.8))))
+        g_r = float(np.sqrt(0.5 * (1.0 + np.clip(pan, -0.8, 0.8))))
+        out[a : a + m, 0] += seg[:m] * g_l
+        out[a : a + m, 1] += seg[:m] * g_r
 
 
 MOODS = {
@@ -246,18 +324,38 @@ MOODS = {
     "lucu": dict(bpm=120, ch=[[60, 64, 67], [65, 69, 72], [67, 71, 74], [60, 64, 67]], lead="pizz", pat="bounce", bass=1),
     "misteri": dict(bpm=70, ch=[[57, 60, 63], [56, 59, 62], [57, 60, 63], [53, 56, 59]], lead="musicbox", pat="sparse", drone=1),
     "malam": dict(bpm=66, ch=[[60, 64, 67], [57, 60, 64], [53, 57, 60], [55, 59, 62]], lead="musicbox", pat="slow", pad=1),
-    # Aliases for v3.0 presets
-    "explainer": dict(bpm=108, ch=[[60, 64, 67], [57, 60, 64], [53, 57, 60], [55, 59, 62]], lead="marimba", pat="arp8", bass=1, perc="shaker"),
+    "explainer": dict(bpm=108, ch=[[60, 64, 67], [57, 60, 64], [53, 57, 60], [55, 59, 62]], lead="epiano", pat="arp8", bass=1, perc="shaker"),
     "cinematic": dict(bpm=78, ch=[[57, 60, 64], [53, 57, 60], [55, 59, 62], [52, 55, 59]], lead="piano", pat="slow", pad=1, bass=1),
     "history": dict(bpm=84, ch=[[55, 58, 62], [51, 55, 58], [53, 56, 60], [50, 53, 57]], lead="musicbox", pat="arp4", pad=1, bass=1),
     "tech": dict(bpm=116, ch=[[59, 62, 66], [57, 60, 64], [55, 59, 62], [57, 61, 64]], lead="pluck", pat="tick", bass=1, perc="shaker"),
 }
 
 
+def _apply_warm_stereo_reverb(arr: np.ndarray) -> np.ndarray:
+    sos = signal.butter(2, 6200.0, btype="lowpass", fs=SR, output="sos")
+    warm = signal.sosfilt(sos, arr, axis=0).astype(np.float32)
+    out = warm.copy()
+    for d_ms, g in ((29, 0.16), (47, 0.11), (73, 0.07)):
+        d = int(d_ms * SR / 1000)
+        if d < len(out):
+            out[d:, 0] += warm[:-d, 1] * g
+            out[d:, 1] += warm[:-d, 0] * g
+    return out
+
+
 def synth_mood_segment(mood: str, dur: float, seed: int = 1) -> np.ndarray:
+    lib_file = _find_library_audio("bgm", mood)
+    if lib_file is not None:
+        try:
+            arr = _decode_audio_ffmpeg(lib_file, channels=2, sr=SR, duration=dur + 0.5, loop=True)
+            if len(arr) > 0:
+                return arr
+        except Exception:
+            pass
+
     m_cfg = MOODS.get((mood or "explainer").strip().lower(), MOODS["explainer"])
     rng = np.random.default_rng(seed)
-    out = np.zeros(int((dur + 1.5) * SR), dtype=np.float32)
+    out = np.zeros((int((dur + 1.5) * SR), 2), dtype=np.float32)
     beat = 60.0 / m_cfg["bpm"]
     bar, t = 0, 0.0
 
@@ -274,44 +372,45 @@ def synth_mood_segment(mood: str, dur: float, seed: int = 1) -> np.ndarray:
             steps = [(0.0, ch[2 % len(ch)] + 12, 0.75), (beat * 2.5, ch[1 % len(ch)] + 12, 0.5)]
         elif pat == "tick":
             steps = [(k * beat / 2, ch[0] + 24 if k % 4 == 0 else ch[2 % len(ch)] + 12, 0.35) for k in range(8)]
-        else:  # bounce
+        else:
             steps = [(k * beat / 2, ch[[0, 2, 1, 2][k % 4] % len(ch)] + 12, 0.6) for k in (0, 1, 2, 3, 5, 7)]
 
-        for off, midi, vel in steps:
-            _put(out, _tone(_hz(midi), 0.7, m_cfg["lead"], vel * 0.45), t + off)
+        for s_idx, (off, midi, vel) in enumerate(steps):
+            pan = -0.22 if s_idx % 2 == 0 else 0.22
+            _put_stereo(out, _tone(_hz(midi), 0.75, m_cfg["lead"], vel * 0.42), t + off, pan=pan)
 
         if m_cfg.get("bass"):
             for k in (0, 2):
                 ln = int(beat * 1.6 * SR)
                 tb = np.arange(ln, dtype=np.float32) / SR
-                _put(out, (np.sin(2 * np.pi * _hz(ch[0] - 24) * tb) * _env(ln, 0.01, 0.45) * 0.42).astype(np.float32), t + k * beat)
+                _put_stereo(out, (np.sin(2 * np.pi * _hz(ch[0] - 24) * tb) * _env(ln, 0.01, 0.45) * 0.42).astype(np.float32), t + k * beat)
         if m_cfg.get("pad"):
-            _put(out, _pad([c - 12 for c in ch], beat * 4, 0.16), t)
+            _put_stereo(out, _pad_stereo([c - 12 for c in ch], beat * 4, 0.16), t)
         if m_cfg.get("drone"):
-            _put(out, _pad([ch[0] - 24, ch[0] - 17], beat * 4, 0.20), t)
+            _put_stereo(out, _pad_stereo([ch[0] - 24, ch[0] - 17], beat * 4, 0.20), t)
 
         perc = m_cfg.get("perc")
         for k in range(8):
             tt = t + k * beat / 2
             if perc == "shaker" and k % 2 == 1:
                 ln = int(0.05 * SR)
-                _put(out, (rng.standard_normal(ln) * _env(ln, 0.002, 0.015) * 0.06).astype(np.float32), tt)
+                _put_stereo(out, (rng.standard_normal(ln) * _env(ln, 0.002, 0.015) * 0.055).astype(np.float32), tt, pan=0.28)
             elif perc == "brush" and k % 2 == 0:
                 ln = int(0.12 * SR)
-                _put(out, (rng.standard_normal(ln) * _env(ln, 0.01, 0.05) * 0.035).astype(np.float32), tt)
+                _put_stereo(out, (rng.standard_normal(ln) * _env(ln, 0.01, 0.05) * 0.032).astype(np.float32), tt, pan=-0.25)
             elif perc == "kick" and k % 2 == 0:
                 ln = int(0.2 * SR)
                 tb = np.arange(ln, dtype=np.float32) / SR
-                _put(out, (np.sin(2 * np.pi * (110 - 70 * tb / 0.2) * tb) * _env(ln, 0.002, 0.09) * 0.45).astype(np.float32), tt)
+                _put_stereo(out, (np.sin(2 * np.pi * (110 - 70 * tb / 0.2) * tb) * _env(ln, 0.002, 0.09) * 0.45).astype(np.float32), tt)
         t += beat * 4
         bar += 1
 
-    return out[: int((dur + 1.5) * SR)]
+    return _apply_warm_stereo_reverb(out[: int((dur + 1.5) * SR)])
 
 
 def synth_bgm_from_timeline(sections: list[dict], total: float) -> np.ndarray:
     total = max(2.0, float(total))
-    out = np.zeros(int((total + 1.0) * SR), dtype=np.float32)
+    out = np.zeros((int((total + 1.0) * SR), 2), dtype=np.float32)
     for i, sec in enumerate(sections):
         a = float(sec.get("start", 0.0))
         b = float(sec.get("end", total))
@@ -320,16 +419,16 @@ def synth_bgm_from_timeline(sections: list[dict], total: float) -> np.ndarray:
         seg = synth_mood_segment(mood, dur + 0.8, seed=i + 3)[: int((dur + 0.8) * SR)].copy()
         fi = min(len(seg) // 2, int(min(0.8, dur / 3.0) * SR))
         if fi > 0:
-            seg[:fi] *= np.linspace(0.0, 1.0, fi, dtype=np.float32)
+            seg[:fi] *= np.linspace(0.0, 1.0, fi, dtype=np.float32)[:, None]
         fo = min(len(seg) // 2, int(0.8 * SR))
         if fo > 0:
-            seg[-fo:] *= np.linspace(1.0, 0.0, fo, dtype=np.float32)
-        _put(out, seg, max(0.0, a - 0.35 if i > 0 else a))
+            seg[-fo:] *= np.linspace(1.0, 0.0, fo, dtype=np.float32)[:, None]
+        _put_stereo(out, seg, max(0.0, a - 0.35 if i > 0 else a))
 
     out = out[: int(total * SR)]
     f_end = min(len(out) // 3, int(min(1.8, total / 4.0) * SR))
     if f_end > 0:
-        out[-f_end:] *= np.linspace(1.0, 0.0, f_end, dtype=np.float32)
+        out[-f_end:] *= np.linspace(1.0, 0.0, f_end, dtype=np.float32)[:, None]
     peak = float(np.max(np.abs(out))) if len(out) else 1.0
     if peak > 0:
         out = (out / peak) * 0.72
@@ -354,8 +453,8 @@ def cmd_scene_sfx(args: argparse.Namespace) -> int:
     mix[: len(arr)] = arr
 
     for ev in events:
-        name = ev.get("name", "pop")
-        t_sec = max(0.0, float(ev.get("time", 0.0)))
+        name = ev.get("name") or ev.get("type") or "pop"
+        t_sec = max(0.0, float(ev.get("time", ev.get("at", 0.0))))
         gain = float(np.clip(ev.get("gain", 1.0), 0.05, 1.5)) * 0.28
         pitch = float(ev.get("pitch", 1.0))
 
@@ -371,7 +470,7 @@ def cmd_scene_sfx(args: argparse.Namespace) -> int:
         mix = np.tanh(mix / 0.95) * 0.95
 
     write_wav_mono(out_wav, mix, sr)
-    print(json.dumps({"out_wav": str(out_wav), "sfx_count": len(events), "duration": duration}))
+    print(json.dumps({"out_wav": str(out_wav), "sfx_count": len(events), "duration": duration, "sample_rate": sr}))
     return 0
 
 
@@ -380,6 +479,7 @@ def cmd_master_mix(args: argparse.Namespace) -> int:
     out_mp4 = Path(args.out_mp4)
     out_mp4.parent.mkdir(parents=True, exist_ok=True)
     bgm_path = Path(args.bgm) if args.bgm else None
+    target_lufs = float(args.target_lufs)
 
     has_bgm = bgm_path is not None and bgm_path.exists()
     if not has_bgm and not args.loudnorm:
@@ -389,15 +489,14 @@ def cmd_master_mix(args: argparse.Namespace) -> int:
 
     if has_bgm:
         bgm_vol = float(np.clip(args.bgm_volume, 0.02, 0.5))
-        # Sidechain ducking: music lowers naturally while narrator speaks, recovers in pauses
         fc = (
             f"[0:a]aresample={SR},aformat=channel_layouts=stereo,asplit=2[vo][key];"
             f"[1:a]aresample={SR},aformat=channel_layouts=stereo,volume={bgm_vol},afade=t=in:st=0:d=0.4[m0];"
-            f"[m0][key]sidechaincompress=threshold=0.03:ratio=6:attack=20:release=400[bgm];"
+            f"[m0][key]sidechaincompress=threshold=0.025:ratio=4.5:attack=15:release=350[bgm];"
             f"[vo][bgm]amix=inputs=2:duration=first:dropout_transition=1.5:normalize=0"
         )
         if args.loudnorm:
-            fc += ",loudnorm=I=-14:TP=-1.5:LRA=11[aout]"
+            fc += f",loudnorm=I={target_lufs}:TP=-1.5:LRA=9[aout]"
         else:
             fc += "[aout]"
         cmd = [
@@ -407,7 +506,7 @@ def cmd_master_mix(args: argparse.Namespace) -> int:
             "-filter_complex", fc,
             "-map", "0:v", "-map", "[aout]",
             "-c:v", "copy",
-            "-c:a", "aac", "-b:a", "192k",
+            "-c:a", "aac", "-b:a", "256k", "-ar", str(SR),
             "-shortest", "-movflags", "+faststart",
             str(out_mp4),
         ]
@@ -415,9 +514,9 @@ def cmd_master_mix(args: argparse.Namespace) -> int:
         cmd = [
             FFMPEG, "-y", "-hide_banner", "-loglevel", "error",
             "-i", str(in_mp4),
-            "-af", "loudnorm=I=-14:TP=-1.5:LRA=11",
+            "-af", f"aresample={SR},aformat=channel_layouts=stereo,loudnorm=I={target_lufs}:TP=-1.5:LRA=9",
             "-c:v", "copy",
-            "-c:a", "aac", "-b:a", "192k",
+            "-c:a", "aac", "-b:a", "256k", "-ar", str(SR),
             "-movflags", "+faststart",
             str(out_mp4),
         ]
@@ -435,23 +534,21 @@ def cmd_synth_bgm(args: argparse.Namespace) -> int:
     out_wav = Path(args.out_wav)
     out_wav.parent.mkdir(parents=True, exist_ok=True)
 
-    assets_bgm = Path(__file__).resolve().parent.parent / "assets" / "bgm"
-    for ext in (".wav", ".mp3", ".m4a"):
-        cand = assets_bgm / f"{preset}{ext}"
-        if cand.exists():
-            cmd = [
-                FFMPEG, "-y", "-hide_banner", "-loglevel", "error",
-                "-stream_loop", "-1", "-i", str(cand),
-                "-t", str(duration), "-ac", "1", "-ar", str(SR),
-                "-c:a", "pcm_s16le", str(out_wav),
-            ]
-            res = subprocess.run(cmd, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-            if res.returncode == 0:
-                print(str(out_wav))
-                return 0
+    cand = _find_library_audio("bgm", preset)
+    if cand is not None:
+        cmd = [
+            FFMPEG, "-y", "-hide_banner", "-loglevel", "error",
+            "-stream_loop", "-1", "-i", str(cand),
+            "-t", str(duration), "-ac", "2", "-ar", str(SR),
+            "-c:a", "pcm_s16le", str(out_wav),
+        ]
+        res = subprocess.run(cmd, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        if res.returncode == 0:
+            print(str(out_wav))
+            return 0
 
     arr = synth_bgm_from_timeline([{"start": 0.0, "end": duration, "mood": preset}], duration)
-    write_wav_mono(out_wav, arr, SR)
+    write_wav_stereo(out_wav, arr, SR)
     print(str(out_wav))
     return 0
 
@@ -470,37 +567,38 @@ def cmd_synth_bgm_timeline(args: argparse.Namespace) -> int:
     if merged:
         merged[-1]["end"] = duration
     arr = synth_bgm_from_timeline(merged, duration)
-    write_wav_mono(out_wav, arr, SR)
+    write_wav_stereo(out_wav, arr, SR)
     print(str(out_wav))
     return 0
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Procedural SFX and Sidechain Audio Mixer for vidanimation.")
+    parser = argparse.ArgumentParser(description="Library-backed & Procedural SFX and 48kHz Stereo Sidechain Audio Mixer for engine-vid.")
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p_sfx = sub.add_parser("scene-sfx", help="Synthesize procedural SFX events and mix with narration WAV.")
+    p_sfx = sub.add_parser("scene-sfx", help="Load/synthesize SFX events and mix with narration WAV at 48kHz.")
     p_sfx.add_argument("narration_wav")
     p_sfx.add_argument("sfx_events_json")
     p_sfx.add_argument("duration", type=float)
     p_sfx.add_argument("out_wav")
     p_sfx.set_defaults(func=cmd_scene_sfx)
 
-    p_mix = sub.add_parser("master-mix", help="Mix optional BGM with sidechain ducking and apply loudnorm.")
+    p_mix = sub.add_parser("master-mix", help="Mix optional BGM with sidechain ducking and apply loudnorm at 48kHz stereo.")
     p_mix.add_argument("video_mp4")
     p_mix.add_argument("out_mp4")
     p_mix.add_argument("--bgm", default=None)
-    p_mix.add_argument("--bgm-volume", type=float, default=0.20)
+    p_mix.add_argument("--bgm-volume", type=float, default=0.18)
+    p_mix.add_argument("--target-lufs", type=float, default=-14.0)
     p_mix.add_argument("--loudnorm", action="store_true")
     p_mix.set_defaults(func=cmd_master_mix)
 
-    p_bgm = sub.add_parser("synth-bgm", help="Synthesize or load a royalty-free BGM track by mood preset.")
+    p_bgm = sub.add_parser("synth-bgm", help="Load or synthesize a 48kHz stereo BGM track by mood preset.")
     p_bgm.add_argument("preset", choices=list(MOODS.keys()))
     p_bgm.add_argument("duration", type=float)
     p_bgm.add_argument("out_wav")
     p_bgm.set_defaults(func=cmd_synth_bgm)
 
-    p_tl = sub.add_parser("synth-bgm-timeline", help="Synthesize multi-mood BGM from scene timeline JSON.")
+    p_tl = sub.add_parser("synth-bgm-timeline", help="Load or synthesize 48kHz stereo multi-mood BGM from scene timeline JSON.")
     p_tl.add_argument("timeline_json")
     p_tl.add_argument("duration", type=float)
     p_tl.add_argument("out_wav")

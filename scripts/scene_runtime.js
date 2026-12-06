@@ -24,7 +24,13 @@ function registerStudioFonts() {
     const full = path.join(FONTS_DIR, file);
     if (fs.statSync(full).size < 1000) continue;
     const lower = file.toLowerCase();
-    if (lower.includes('mono')) {
+    if (lower.includes('jetbrains')) {
+      GlobalFonts.registerFromPath(full, 'JetBrainsMono');
+      GlobalFonts.registerFromPath(full, 'StudioMono');
+    } else if (lower.includes('robotomono')) {
+      GlobalFonts.registerFromPath(full, 'RobotoMono');
+      GlobalFonts.registerFromPath(full, 'StudioMono');
+    } else if (lower.includes('mono')) {
       GlobalFonts.registerFromPath(full, 'StudioMono');
     } else if (lower.includes('baloo2')) {
       GlobalFonts.registerFromPath(full, 'Baloo2');
@@ -36,8 +42,13 @@ function registerStudioFonts() {
       GlobalFonts.registerFromPath(full, 'Nunito');
     } else if (lower.includes('poppins')) {
       GlobalFonts.registerFromPath(full, 'Poppins');
-    } else if (lower.includes('jetbrains')) {
-      GlobalFonts.registerFromPath(full, 'JetBrainsMono');
+    } else if (lower.includes('plusjakarta')) {
+      GlobalFonts.registerFromPath(full, 'Plus Jakarta Sans');
+      GlobalFonts.registerFromPath(full, 'PlusJakartaSans');
+      GlobalFonts.registerFromPath(full, 'StudioSans');
+      GlobalFonts.registerFromPath(full, 'Segoe UI');
+      GlobalFonts.registerFromPath(full, 'Arial');
+      hasStudioSans = true;
     } else {
       GlobalFonts.registerFromPath(full, 'StudioSans');
       GlobalFonts.registerFromPath(full, 'Segoe UI');

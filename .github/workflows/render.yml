@@ -23,7 +23,7 @@ on:
 jobs:
   render:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 45
     permissions:
       contents: read
 
@@ -31,16 +31,32 @@ jobs:
       - name: Checkout worker repository
         uses: actions/checkout@v4
 
-      - name: Install FFmpeg and Chromium (for three_d WebGL scenes)
+      - name: Install FFmpeg, Chromium, and headless Blender runtime libs
         run: |
+          sudo apt-get update -qq
           if ! command -v ffmpeg >/dev/null 2>&1; then
-            sudo apt-get update -qq
             sudo apt-get install -y -qq ffmpeg
           fi
           if ! command -v google-chrome >/dev/null 2>&1 && ! command -v chromium-browser >/dev/null 2>&1 && ! command -v chromium >/dev/null 2>&1; then
-            sudo apt-get update -qq
             sudo apt-get install -y -qq chromium-browser || sudo apt-get install -y -qq chromium
           fi
+          sudo apt-get install -y -qq libx11-6 libxi6 libxxf86vm1 libxfixes3 libxrender1 libgl1 libsm6 libxkbcommon0 libegl1 libxext6 xz-utils
+
+      - name: Cache Blender 5.3.0 Linux headless
+        id: cache-blender
+        uses: actions/cache@v4
+        with:
+          path: .blender
+          key: blender-linux-5.3.0-x64
+
+      - name: Download Blender 5.3.0 Linux headless
+        if: steps.cache-blender.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p .blender
+          curl -fsSL -o /tmp/blender.tar.xz "https://download.blender.org/release/Blender5.3/blender-5.3.0-linux-x64.tar.xz"
+          tar -xf /tmp/blender.tar.xz -C .blender --strip-components=1
+          rm -f /tmp/blender.tar.xz
+          ./.blender/blender --background --version
 
       - name: Setup Node.js 22
         uses: actions/setup-node@v4
@@ -112,10 +128,11 @@ jobs:
             }
           '
 
-      - name: Render video (Skia + Strict Free Mode)
+      - name: Render video (Skia + Blender + Strict Free Mode)
         env:
           STRICT_FREE_MODE: "true"
           CANVAS_ENGINE: "skia"
+          BLENDER_PATH: "${{ github.workspace }}/.blender/blender"
           FINAL_OUTPUT_DIR: "${{ github.workspace }}/work/final"
         run: node scripts/run_job.js "work/jobs/${{ inputs.job_id }}"
 
@@ -131,3 +148,4 @@ jobs:
             work/jobs/${{ inputs.job_id }}/qc-report.json
             work/jobs/${{ inputs.job_id }}/project_completed.json
             work/jobs/${{ inputs.job_id }}/worker.log
+            work/jobs/${{ inputs.job_id }}/scene_*_blender.log

@@ -112,7 +112,7 @@ async function api(token, urlPath, opts = {}) {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
-      message: 'Sync engine-vid v3.2 cloud worker',
+      message: 'Sync engine-vid v3.3 cloud worker (Blender 5.3 + Gemini TTS + v2 upgrades)',
       tree: tree.sha,
       parents: [baseCommitSha]
     })

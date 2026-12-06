@@ -1,4 +1,4 @@
-"""Synthesize natural Indonesian WAV using edge-tts (e.g., id-ID-GadisNeural) and convert to 24kHz PCM WAV."""
+"""Synthesize natural Indonesian WAV using edge-tts and master to 48kHz PCM WAV."""
 import asyncio
 import os
 import subprocess
@@ -7,10 +7,21 @@ import wave
 import edge_tts
 
 voice_id, text, out_wav = sys.argv[1], sys.argv[2], sys.argv[3]
-rate = sys.argv[4] if len(sys.argv) > 4 else "+3%"
-pitch = sys.argv[5] if len(sys.argv) > 5 else "-1Hz"
+rate = sys.argv[4] if len(sys.argv) > 4 else "+0%"
+pitch = sys.argv[5] if len(sys.argv) > 5 else "+0Hz"
 ffmpeg_bin = os.environ.get("FFMPEG_PATH", "ffmpeg")
 tmp_mp3 = out_wav + ".tmp.mp3"
+
+VOCAL_CHAIN = (
+    "silenceremove=start_periods=1:start_silence=0.06:start_threshold=-48dB,"
+    "areverse,silenceremove=start_periods=1:start_silence=0.10:start_threshold=-48dB,areverse,"
+    "highpass=f=75,"
+    "equalizer=f=180:t=q:w=1.2:g=2.0,"
+    "equalizer=f=3200:t=q:w=1.4:g=2.2,"
+    "equalizer=f=7500:t=q:w=1.8:g=-1.2,"
+    "acompressor=threshold=-20dB:ratio=2.8:attack=8:release=120:makeup=2,"
+    "alimiter=limit=0.95"
+)
 
 
 async def synthesize():
@@ -28,12 +39,11 @@ try:
             "-i",
             tmp_mp3,
             "-af",
-            "silenceremove=start_periods=1:start_silence=0.06:start_threshold=-48dB,"
-            "areverse,silenceremove=start_periods=1:start_silence=0.10:start_threshold=-48dB,areverse",
+            VOCAL_CHAIN,
             "-ac",
             "1",
             "-ar",
-            "24000",
+            "48000",
             "-c:a",
             "pcm_s16le",
             out_wav,

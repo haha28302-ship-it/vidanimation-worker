@@ -9,11 +9,12 @@
  * - Optional 2D finishing presets (clean, hand_drawn_2d, editorial_grain)
  */
 const fs = require('fs');
+const os = require('os');
 const path = require('path');
 const { spawn, execFileSync } = require('child_process');
 const { createCanvas } = require('@napi-rs/canvas');
 const { validateScene } = require('./validate_scene');
-const { isStrictFreeMode, getCanvasEngine } = require('./config');
+const { isStrictFreeMode, getCanvasEngine, loadProjectEnv } = require('./config');
 const { registerStudioFonts, compileScene, createSceneArg } = require('./scene_runtime');
 
 const IS_WIN = process.platform === 'win32';
@@ -22,13 +23,17 @@ const PYTHON = process.env.PYTHON_PATH || path.join(ROOT, '.venv', IS_WIN ? 'Scr
 const MODEL = path.join(ROOT, 'models', 'id_ID-news_tts-medium.onnx');
 const TTS_PY = path.join(__dirname, 'tts_synth.py');
 const TTS_EDGE_PY = path.join(__dirname, 'tts_edge.py');
+const TTS_GEMINI_PY = path.join(__dirname, 'tts_gemini.py');
+const TTS_PREP_PY = path.join(__dirname, 'tts_voice_prep.py');
 const NORMALIZER_PY = path.join(__dirname, 'text_normalizer.py');
 const ALIGN_BATCH_PY = path.join(__dirname, 'align_batch.py');
 const AUDIO_MIX_PY = path.join(__dirname, 'audio_mix.py');
 const QA_VIDEO_PY = path.join(__dirname, 'qa_video.py');
 const POSTPROCESS_PY = path.join(__dirname, 'media', 'postprocess.py');
+const BURN_CAPTIONS_PY = path.join(__dirname, 'media', 'burn_captions.py');
 const CHROME = process.env.CHROME_PATH || 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe';
 const THREE_BUILD_DIR = path.join(ROOT, 'node_modules', 'three', 'build');
+const THREE_JSM_DIR = path.join(ROOT, 'node_modules', 'three', 'examples', 'jsm');
 const FONTS_DIR = path.join(ROOT, 'assets', 'fonts');
 
 function resolveChromePath() {
@@ -47,6 +52,37 @@ function resolveChromePath() {
   return CHROME;
 }
 
+function resolveBlenderPath() {
+  if (process.env.BLENDER_PATH && fs.existsSync(process.env.BLENDER_PATH)) {
+    return process.env.BLENDER_PATH;
+  }
+  if (IS_WIN) {
+    const base = 'C:\\Program Files\\Blender Foundation';
+    if (fs.existsSync(base)) {
+      const dirs = fs.readdirSync(base, { withFileTypes: true })
+        .filter(d => d.isDirectory() && /^blender/i.test(d.name))
+        .map(d => d.name)
+        .sort()
+        .reverse();
+      for (const dir of dirs) {
+        const exe = path.join(base, dir, 'blender.exe');
+        if (fs.existsSync(exe)) return exe;
+      }
+    }
+    return 'blender.exe';
+  }
+  const unixCandidates = [
+    path.join(ROOT, '.blender', 'blender'),
+    '/opt/blender/blender',
+    '/usr/local/bin/blender',
+    '/usr/bin/blender'
+  ];
+  for (const p of unixCandidates) {
+    if (fs.existsSync(p)) return p;
+  }
+  return 'blender';
+}
+
 function buildFontFaceCss() {
   if (!fs.existsSync(FONTS_DIR)) return '';
   const rules = [];
@@ -56,9 +92,32 @@ function buildFontFaceCss() {
     if (fs.statSync(full).size < 1000) continue;
     const b64 = fs.readFileSync(full).toString('base64');
     const lower = file.toLowerCase();
-    const families = lower.includes('mono') ? ['StudioMono'] : ['StudioSans', 'Segoe UI', 'Arial'];
-    for (const fam of families) {
-      rules.push(`@font-face { font-family: "${fam}"; src: url(data:font/ttf;base64,${b64}) format("truetype"); font-weight: 100 900; font-style: normal; }`);
+    let specs = [];
+    if (lower.includes('jetbrains')) {
+      specs = [['JetBrainsMono', '100 900'], ['StudioMono', '100 900']];
+    } else if (lower.includes('robotomono')) {
+      specs = [['RobotoMono', '100 900'], ['StudioMono', '100 900']];
+    } else if (lower.includes('poppins-extrabold')) {
+      specs = [['Poppins', '800 900']];
+    } else if (lower.includes('poppins-bold')) {
+      specs = [['Poppins', '700']];
+    } else if (lower.includes('baloo2')) {
+      specs = [['Baloo2', '100 900']];
+    } else if (lower.includes('bungee')) {
+      specs = [['Bungee', '400 800']];
+    } else if (lower.includes('fredoka')) {
+      specs = [['Fredoka', '100 900']];
+    } else if (lower.includes('nunito')) {
+      specs = [['Nunito', '100 900']];
+    } else if (lower.includes('plusjakarta')) {
+      specs = [['Plus Jakarta Sans', '100 900'], ['PlusJakartaSans', '100 900'], ['StudioSans', '100 900'], ['Segoe UI', '100 900'], ['Arial', '100 900']];
+    } else if (lower.includes('mono')) {
+      specs = [['StudioMono', '100 900']];
+    } else {
+      specs = [['StudioSans', '100 900'], ['Segoe UI', '100 900'], ['Arial', '100 900']];
+    }
+    for (const [fam, weight] of specs) {
+      rules.push(`@font-face { font-family: "${fam}"; src: url(data:font/ttf;base64,${b64}) format("truetype"); font-weight: ${weight}; font-style: normal; }`);
     }
   }
   return rules.join('\n');
@@ -168,15 +227,16 @@ async function renderCanvasSceneSkia(jobDir, item, LW, LH, PW, PH, scale, fps, p
   }
 
   const isPreview = profile === 'preview';
-  const ffPreset = isPreview ? 'ultrafast' : 'medium';
-  const ffCrf = isPreview ? '25' : '18';
+  const ffPreset = isPreview ? 'ultrafast' : 'slow';
+  const ffCrf = isPreview ? '25' : '16';
+  const ffAudioBitrate = isPreview ? '192k' : '256k';
 
   const ff = spawn(FFMPEG, [
     '-y', '-f', 'rawvideo', '-pix_fmt', 'rgba', '-s', `${PW}x${PH}`, '-framerate', String(fps), '-i', '-',
     '-i', sceneAudio,
     '-vf', `fps=${fps},format=yuv420p`,
     '-c:v', 'libx264', '-preset', ffPreset, '-crf', ffCrf, '-pix_fmt', 'yuv420p',
-    '-c:a', 'aac', '-b:a', '192k', '-af', 'apad', '-t', String(dur), '-movflags', '+faststart', outMp4
+    '-c:a', 'aac', '-b:a', ffAudioBitrate, '-ar', '48000', '-af', 'apad', '-t', String(dur), '-movflags', '+faststart', outMp4
   ], { stdio: ['pipe', 'ignore', 'pipe'], windowsHide: true });
 
   let ffErr = '';
@@ -656,8 +716,9 @@ async function renderThreeDScene(browser, jobDir, item, LW, LH, PW, PH, scale, f
     }, sc.javascript_function, words, dur, LW, LH, PW, PH, scale);
 
     const isPreview = profile === 'preview';
-    const ffPreset = isPreview ? 'ultrafast' : 'medium';
-    const ffCrf = isPreview ? '25' : '18';
+    const ffPreset = isPreview ? 'ultrafast' : 'slow';
+    const ffCrf = isPreview ? '25' : '16';
+    const ffAudioBitrate = isPreview ? '192k' : '256k';
 
     const frame0 = await page.evaluate((pw, ph, scScale) => {
       window.__collecting = true;
@@ -689,7 +750,7 @@ async function renderThreeDScene(browser, jobDir, item, LW, LH, PW, PH, scale, f
       '-y', '-f', 'image2pipe', '-vcodec', 'png', '-framerate', String(fps), '-i', '-', '-i', sceneAudio,
       '-vf', 'format=yuv420p', '-r', String(fps),
       '-c:v', 'libx264', '-preset', ffPreset, '-crf', ffCrf, '-pix_fmt', 'yuv420p',
-      '-c:a', 'aac', '-b:a', '192k', '-af', 'apad', '-t', String(dur), '-movflags', '+faststart', outMp4
+      '-c:a', 'aac', '-b:a', ffAudioBitrate, '-ar', '48000', '-af', 'apad', '-t', String(dur), '-movflags', '+faststart', outMp4
     ], { stdio: ['pipe', 'ignore', 'pipe'], windowsHide: true });
 
     let ffErr = '';
@@ -728,37 +789,401 @@ async function renderThreeDScene(browser, jobDir, item, LW, LH, PW, PH, scale, f
   }
 }
 
-function renderImageMotionScene(jobDir, item, PW, PH, fps, aspectRatio) {
-  const { sid, sc, dur, wavPath } = item;
+function maybeBurnSceneCaptions(jobDir, sid, srcMp4, wordsPath, captionStyle, fps) {
+  if (!captionStyle || captionStyle === 'none') return srcMp4;
+  const outMp4 = path.join(jobDir, `scene_${sid}_captioned.mp4`);
+  execFileSync(PYTHON, [
+    BURN_CAPTIONS_PY,
+    '--video', srcMp4,
+    '--words', wordsPath,
+    '--out', outMp4,
+    '--style', captionStyle,
+    '--fonts-dir', FONTS_DIR,
+    '--fps', String(fps)
+  ], { stdio: 'pipe', windowsHide: true });
+  return outMp4;
+}
+
+function mixSceneExplicitSfx(jobDir, sid, wavPath, sfxList, dur) {
+  if (!Array.isArray(sfxList) || sfxList.length === 0) return wavPath;
+  const sfxJson = path.join(jobDir, `scene_${sid}_sfx.json`);
+  const mixedWav = path.join(jobDir, `scene_${sid}_mixed.wav`);
+  fs.writeFileSync(sfxJson, JSON.stringify(sfxList, null, 2), 'utf8');
+  execFileSync(PYTHON, [AUDIO_MIX_PY, 'scene-sfx', wavPath, sfxJson, String(dur), mixedWav], { stdio: 'pipe', windowsHide: true });
+  return mixedWav;
+}
+
+async function renderBlenderScene(jobDir, item, PW, PH, fps, profile, project, captionStyle) {
+  const { sid, sc, words, wordsPath, dur, wavPath } = item;
+  const rawMp4 = path.join(jobDir, `scene_${sid}_raw.mp4`);
+  const outMp4 = path.join(jobDir, `scene_${sid}.mp4`);
+  const frames = Math.ceil(dur * fps);
+  if (frames > fps * 120) throw new Error(`Scene ${sid} exceeds max frames (${frames})`);
+
+  let scriptPath = sc.blender_script_path || '';
+  if (sc.blender_script) {
+    scriptPath = path.join(jobDir, `scene_${sid}_blender.py`);
+    fs.writeFileSync(scriptPath, sc.blender_script, 'utf8');
+  }
+  if (!scriptPath || !fs.existsSync(scriptPath)) {
+    throw new Error(`Scene ${sid} (blender_py) missing blender_script or valid blender_script_path`);
+  }
+
+  const previewStillsOnly = Boolean(sc.preview_stills_only || (project.output && project.output.preview_stills_only));
+  const renderW = previewStillsOnly ? Math.max(2, Math.round(PW * 0.5) & ~1) : PW;
+  const renderH = previewStillsOnly ? Math.max(2, Math.round(PH * 0.5) & ~1) : PH;
+
+  let stillFrames = [];
+  if (previewStillsOnly) {
+    if (Array.isArray(sc.still_frames) && sc.still_frames.length > 0) {
+      stillFrames = sc.still_frames.map(n => Math.max(0, Math.min(frames - 1, Math.round(Number(n)))));
+    } else {
+      const count = Math.min(6, Math.max(1, frames));
+      for (let k = 0; k < count; k++) {
+        stillFrames.push(count === 1 ? 0 : Math.round((k * (frames - 1)) / (count - 1)));
+      }
+      stillFrames = Array.from(new Set(stillFrames));
+    }
+  }
+
+  const outFramesDir = path.join(jobDir, `scene_${sid}_frames`);
+  fs.mkdirSync(outFramesDir, { recursive: true });
+  const voiceEnergy = Array.from(computeVoiceEnergy(wavPath, fps, frames));
+  const alignedRaw = JSON.parse(fs.readFileSync(wordsPath, 'utf8'));
+
+  const metaPath = path.join(jobDir, `scene_${sid}_blender_meta.json`);
+  const meta = {
+    scene_id: sid,
+    width: renderW,
+    height: renderH,
+    target_width: PW,
+    target_height: PH,
+    fps,
+    duration: dur,
+    frames,
+    words: alignedRaw.words || words,
+    voiceEnergy,
+    out_frames_dir: outFramesDir,
+    render_engine: sc.render_engine || 'CYCLES',
+    samples: Number(sc.samples) || (previewStillsOnly ? 20 : 28),
+    preview_stills_only: previewStillsOnly,
+    still_frames: stillFrames,
+    style: project.style || {},
+    scene: {
+      scene_id: sid,
+      text: sc.text,
+      visual_brief: sc.visual_brief || '',
+      style_notes: sc.style_notes || ''
+    },
+    assets_dir: process.env.ENGINE_VID_ASSETS_DIR || 'D:\\AG\\03_Resources\\EngineVid-Assets'
+  };
+  fs.writeFileSync(metaPath, JSON.stringify(meta, null, 2), 'utf8');
+
+  const blenderBin = resolveBlenderPath();
+  const isLocalWin = IS_WIN && process.env.CI !== 'true';
+  const args = ['--background', '--factory-startup', '--python-exit-code', '1'];
+  if (isLocalWin) {
+    const threads = Math.max(1, Number(sc.threads || process.env.BLENDER_THREADS || 8));
+    args.push('--threads', String(threads));
+  }
+  args.push('--python', scriptPath, '--', metaPath);
+
+  const logPath = path.join(jobDir, `scene_${sid}_blender.log`);
+  const logStream = fs.createWriteStream(logPath, { flags: 'w' });
+
+  await new Promise((resolve, reject) => {
+    const child = spawn(blenderBin, args, { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
+    if (isLocalWin && child.pid) {
+      try {
+        os.setPriority(child.pid, os.constants.priority.PRIORITY_BELOW_NORMAL);
+      } catch (_) {}
+    }
+    let tail = '';
+    const onData = (chunk) => {
+      const s = chunk.toString();
+      logStream.write(s);
+      tail = (tail + s).slice(-2500);
+    };
+    child.stdout.on('data', onData);
+    child.stderr.on('data', onData);
+    child.on('error', (err) => {
+      logStream.end();
+      reject(new Error(`Blender spawn failed (${blenderBin}): ${err.message}`));
+    });
+    child.on('close', (code) => {
+      logStream.end();
+      if (code !== 0) {
+        reject(new Error(`Blender exited with code ${code}. Tail:\n${tail}`));
+      } else {
+        resolve();
+      }
+    });
+  });
+
+  const sceneAudio = mixSceneExplicitSfx(jobDir, sid, wavPath, sc.sfx, dur);
+  const isPreview = profile === 'preview' || previewStillsOnly;
+  const ffPreset = isPreview ? 'ultrafast' : 'slow';
+  const ffCrf = isPreview ? '25' : '16';
+  const ffAudioBitrate = isPreview ? '192k' : '256k';
+
+  if (previewStillsOnly) {
+    const pngs = fs.readdirSync(outFramesDir)
+      .filter(f => f.toLowerCase().endsWith('.png'))
+      .sort()
+      .map(f => path.join(outFramesDir, f));
+    if (!pngs.length) {
+      throw new Error(`Scene ${sid} (blender_py preview_stills_only) produced no PNG stills in ${outFramesDir}`);
+    }
+    const gridOut = path.join(jobDir, `scene_${sid}_preview_stills.png`);
+    const gridPy = [
+      'import sys, math',
+      'from PIL import Image, ImageDraw',
+      'paths = sys.argv[2:]',
+      'imgs = [Image.open(p).convert("RGB") for p in paths]',
+      'w, h = imgs[0].size',
+      'cols = min(3, len(imgs)); rows = math.ceil(len(imgs) / cols)',
+      'canvas = Image.new("RGB", (cols * w, rows * h), (15, 23, 42))',
+      'draw = ImageDraw.Draw(canvas)',
+      'for idx, (im, p) in enumerate(zip(imgs, paths)):',
+      '    r, c = divmod(idx, cols)',
+      '    canvas.paste(im, (c * w, r * h))',
+      '    draw.rectangle([c * w + 8, r * h + 8, c * w + 170, r * h + 38], fill=(0, 0, 0))',
+      '    draw.text((c * w + 16, r * h + 14), p.split("\\\\")[-1].split("/")[-1], fill=(250, 204, 21))',
+      'canvas.save(sys.argv[1])'
+    ].join('\n');
+    try {
+      execFileSync(PYTHON, ['-c', gridPy, gridOut, ...pngs], { stdio: 'pipe', windowsHide: true });
+    } catch (_) {}
+
+    const perDur = Math.max(0.25, dur / pngs.length);
+    const listTxt = path.join(jobDir, `scene_${sid}_stills_concat.txt`);
+    const lines = [];
+    for (const p of pngs) {
+      lines.push(`file '${path.resolve(p).replace(/\\/g, '/')}'`);
+      lines.push(`duration ${perDur.toFixed(4)}`);
+    }
+    lines.push(`file '${path.resolve(pngs[pngs.length - 1]).replace(/\\/g, '/')}'`);
+    fs.writeFileSync(listTxt, lines.join('\n'), 'utf8');
+
+    execFileSync(FFMPEG, [
+      '-y', '-f', 'concat', '-safe', '0', '-i', listTxt, '-i', sceneAudio,
+      '-vf', `scale=${PW}:${PH}:force_original_aspect_ratio=decrease,pad=${PW}:${PH}:(ow-iw)/2:(oh-ih)/2,fps=${fps},format=yuv420p`,
+      '-t', String(dur),
+      '-c:v', 'libx264', '-preset', 'ultrafast', '-crf', '24', '-pix_fmt', 'yuv420p',
+      '-c:a', 'aac', '-b:a', ffAudioBitrate, '-ar', '48000', '-af', 'apad', '-movflags', '+faststart', outMp4
+    ], { stdio: 'pipe', windowsHide: true });
+    return outMp4;
+  }
+
+  const framePattern = path.join(outFramesDir, 'frame_%05d.png');
+  execFileSync(FFMPEG, [
+    '-y', '-framerate', String(fps), '-start_number', '0', '-i', framePattern, '-i', sceneAudio,
+    '-vf', `scale=${PW}:${PH}:force_original_aspect_ratio=increase,crop=${PW}:${PH},fps=${fps},format=yuv420p`,
+    '-t', String(dur),
+    '-c:v', 'libx264', '-preset', ffPreset, '-crf', ffCrf, '-pix_fmt', 'yuv420p',
+    '-c:a', 'aac', '-b:a', ffAudioBitrate, '-ar', '48000', '-af', 'apad', '-movflags', '+faststart', rawMp4
+  ], { stdio: 'pipe', windowsHide: true });
+  const captioned = maybeBurnSceneCaptions(jobDir, sid, rawMp4, wordsPath, sc.caption_style || captionStyle, fps);
+  if (captioned !== outMp4) fs.copyFileSync(captioned, outMp4);
+  return outMp4;
+}
+
+function getMimeType(filePath) {
+  const ext = path.extname(filePath).toLowerCase();
+  const map = {
+    '.html': 'text/html; charset=utf-8',
+    '.js': 'application/javascript; charset=utf-8',
+    '.mjs': 'application/javascript; charset=utf-8',
+    '.css': 'text/css; charset=utf-8',
+    '.json': 'application/json; charset=utf-8',
+    '.png': 'image/png',
+    '.jpg': 'image/jpeg',
+    '.jpeg': 'image/jpeg',
+    '.svg': 'image/svg+xml',
+    '.glb': 'model/gltf-binary',
+    '.gltf': 'model/gltf+json',
+    '.hdr': 'application/octet-stream',
+    '.bin': 'application/octet-stream'
+  };
+  return map[ext] || 'application/octet-stream';
+}
+
+function safeResolveUnder(baseDir, relPath) {
+  const clean = relPath.replace(/^\/+/, '').split('?')[0];
+  const resolved = path.resolve(baseDir, clean);
+  const normBase = path.resolve(baseDir) + path.sep;
+  if (resolved !== path.resolve(baseDir) && !resolved.startsWith(normBase)) {
+    return null;
+  }
+  return resolved;
+}
+
+async function renderDeep3DHtmlScene(browser, jobDir, item, LW, LH, PW, PH, scale, fps, profile, project) {
+  const { sid, sc, words, wordsPath, dur, wavPath } = item;
+  const outMp4 = path.join(jobDir, `scene_${sid}.mp4`);
+  const frames = Math.ceil(dur * fps);
+  if (frames > fps * 120) throw new Error(`Scene ${sid} exceeds max frames (${frames})`);
+  const htmlDir = sc.html_dir;
+  const entryHtml = sc.entry_html || 'render.html';
+  if (!htmlDir || !fs.existsSync(htmlDir)) {
+    throw new Error(`Scene ${sid} (deep_3d_html) html_dir not found: ${htmlDir}`);
+  }
+  const entryPath = safeResolveUnder(htmlDir, entryHtml);
+  if (!entryPath || !fs.existsSync(entryPath)) {
+    throw new Error(`Scene ${sid} (deep_3d_html) entry_html not found: ${entryHtml}`);
+  }
+
+  const page = await browser.newPage();
+  try {
+    await page.setRequestInterception(true);
+    const fontCss = buildFontFaceCss();
+
+    page.on('request', r => {
+      const url = r.url();
+      if (url.startsWith('data:') || url === 'about:blank') return r.continue();
+      if (url.startsWith('https://vidanimation.local/three/')) {
+        const rel = url.slice('https://vidanimation.local/three/'.length);
+        const fp = safeResolveUnder(THREE_BUILD_DIR, rel);
+        if (fp && fs.existsSync(fp)) {
+          return r.respond({ status: 200, headers: { 'Access-Control-Allow-Origin': '*' }, contentType: getMimeType(fp), body: fs.readFileSync(fp) });
+        }
+      }
+      if (url.startsWith('https://vidanimation.local/three-addons/')) {
+        const rel = url.slice('https://vidanimation.local/three-addons/'.length);
+        const fp = safeResolveUnder(THREE_JSM_DIR, rel);
+        if (fp && fs.existsSync(fp)) {
+          return r.respond({ status: 200, headers: { 'Access-Control-Allow-Origin': '*' }, contentType: getMimeType(fp), body: fs.readFileSync(fp) });
+        }
+      }
+      if (url.startsWith('https://vidanimation.local/project/')) {
+        const rel = url.slice('https://vidanimation.local/project/'.length);
+        const fp = safeResolveUnder(htmlDir, rel);
+        if (fp && fs.existsSync(fp)) {
+          if (rel.split('?')[0] === entryHtml) {
+            let html = fs.readFileSync(fp, 'utf8');
+            const fontTag = `<style>${fontCss}</style>`;
+            html = html.includes('</head>') ? html.replace('</head>', `${fontTag}</head>`) : `${fontTag}${html}`;
+            return r.respond({ status: 200, contentType: 'text/html; charset=utf-8', body: html });
+          }
+          return r.respond({ status: 200, headers: { 'Access-Control-Allow-Origin': '*' }, contentType: getMimeType(fp), body: fs.readFileSync(fp) });
+        }
+      }
+      return r.abort();
+    });
+
+    await page.setViewport({ width: PW, height: PH, deviceScaleFactor: 1 });
+    await page.goto(`https://vidanimation.local/project/${entryHtml}`, { waitUntil: 'networkidle0' });
+    await page.evaluate(() => document.fonts.ready);
+
+    const voiceEnergy = Array.from(computeVoiceEnergy(wavPath, fps, frames));
+    const alignedRaw = JSON.parse(fs.readFileSync(wordsPath, 'utf8'));
+    const initMeta = {
+      width: PW,
+      height: PH,
+      lw: LW,
+      lh: LH,
+      scale,
+      fps,
+      duration: dur,
+      frames,
+      words: alignedRaw.words || words,
+      voiceEnergy,
+      style: project.style || {},
+      scene: sc
+    };
+
+    await page.evaluate(async (meta) => {
+      if (typeof window.initFilm !== 'function') {
+        throw new Error('deep_3d_html entry must define async/sync window.initFilm(meta)');
+      }
+      await window.initFilm(meta);
+    }, initMeta);
+
+    let sfxList = Array.isArray(sc.sfx) ? sc.sfx.slice() : [];
+    const filmSfx = await page.evaluate(() => (typeof window.getSfxEvents === 'function' ? window.getSfxEvents() : []));
+    if (Array.isArray(filmSfx) && filmSfx.length > 0) {
+      sfxList = sfxList.concat(filmSfx);
+    }
+    const sceneAudio = mixSceneExplicitSfx(jobDir, sid, wavPath, sfxList, dur);
+
+    const isPreview = profile === 'preview';
+    const ffPreset = isPreview ? 'ultrafast' : 'slow';
+    const ffCrf = isPreview ? '25' : '16';
+    const ffAudioBitrate = isPreview ? '192k' : '256k';
+
+    const ff = spawn(FFMPEG, [
+      '-y', '-f', 'image2pipe', '-vcodec', 'png', '-framerate', String(fps), '-i', '-', '-i', sceneAudio,
+      '-vf', 'format=yuv420p', '-r', String(fps),
+      '-c:v', 'libx264', '-preset', ffPreset, '-crf', ffCrf, '-pix_fmt', 'yuv420p',
+      '-c:a', 'aac', '-b:a', ffAudioBitrate, '-ar', '48000', '-af', 'apad', '-t', String(dur), '-movflags', '+faststart', outMp4
+    ], { stdio: ['pipe', 'ignore', 'pipe'], windowsHide: true });
+
+    let ffErr = '';
+    ff.stderr.on('data', d => { ffErr += d.toString(); });
+
+    for (let i = 0; i < frames; i++) {
+      const b64 = await page.evaluate(async (frameIdx) => {
+        const res = await window.renderFrame(frameIdx);
+        if (typeof res === 'string') return res.includes(',') ? res.split(',')[1] : res;
+        const c = document.getElementById('out') || document.querySelector('canvas');
+        return c.toDataURL('image/png').split(',')[1];
+      }, i);
+      if (!ff.stdin.write(Buffer.from(b64, 'base64'))) {
+        await new Promise(r => ff.stdin.once('drain', r));
+      }
+    }
+    ff.stdin.end();
+    const code = await new Promise(r => ff.on('close', r));
+    if (code !== 0) throw new Error(`FFmpeg failed (${code}): ${ffErr.slice(-500)}`);
+    return outMp4;
+  } finally {
+    await page.close();
+  }
+}
+
+function renderImageMotionScene(jobDir, item, PW, PH, fps, aspectRatio, captionStyle) {
+  const { sid, sc, wordsPath, dur, wavPath } = item;
+  const rawMp4 = path.join(jobDir, `scene_${sid}_raw.mp4`);
   const outMp4 = path.join(jobDir, `scene_${sid}.mp4`);
   const imgPath = sc.image_path;
   if (!imgPath) {
     throw new Error(`Scene ${sid} (image_motion) requires local image_path (paid image_prompt is disabled in STRICT_FREE_MODE).`);
   }
+  const sceneAudio = mixSceneExplicitSfx(jobDir, sid, wavPath, sc.sfx, dur);
   execFileSync(PYTHON, [
     POSTPROCESS_PY, 'image-motion',
-    '-i', imgPath, '-o', outMp4,
+    '-i', imgPath, '-o', rawMp4,
     '--duration', String(dur), '--width', String(PW), '--height', String(PH), '--fps', String(fps),
-    '--audio', wavPath
+    '--audio', sceneAudio
   ], { stdio: 'pipe', windowsHide: true });
+  const captioned = maybeBurnSceneCaptions(jobDir, sid, rawMp4, wordsPath, sc.caption_style || captionStyle, fps);
+  if (captioned !== outMp4) fs.copyFileSync(captioned, outMp4);
   return outMp4;
 }
 
-function renderAiVideoScene(jobDir, item, PW, PH, fps, aspectRatio) {
-  const { sid, sc, dur, wavPath } = item;
+function renderAiVideoScene(jobDir, item, PW, PH, fps, aspectRatio, captionStyle, profile) {
+  const { sid, sc, wordsPath, dur, wavPath } = item;
+  const rawMp4 = path.join(jobDir, `scene_${sid}_raw.mp4`);
   const outMp4 = path.join(jobDir, `scene_${sid}.mp4`);
   const srcVid = sc.video_path;
   if (!srcVid) {
     throw new Error(`Scene ${sid} (ai_video) requires local video_path (paid video_prompt is disabled in STRICT_FREE_MODE).`);
   }
+  const sceneAudio = mixSceneExplicitSfx(jobDir, sid, wavPath, sc.sfx, dur);
+  const isPreview = profile === 'preview';
+  const ffPreset = isPreview ? 'ultrafast' : 'slow';
+  const ffCrf = isPreview ? '25' : '16';
+  const ffAudioBitrate = isPreview ? '192k' : '256k';
   const vf = `scale=${PW}:${PH}:force_original_aspect_ratio=increase,crop=${PW}:${PH},fps=${fps},format=yuv420p`;
   execFileSync(FFMPEG, [
-    '-y', '-stream_loop', '-1', '-i', srcVid, '-i', wavPath,
+    '-y', '-stream_loop', '-1', '-i', srcVid, '-i', sceneAudio,
     '-map', '0:v', '-map', '1:a',
     '-vf', vf, '-t', String(dur),
-    '-c:v', 'libx264', '-preset', 'medium', '-crf', '18', '-pix_fmt', 'yuv420p',
-    '-c:a', 'aac', '-b:a', '192k', '-af', 'apad', '-movflags', '+faststart', outMp4
+    '-c:v', 'libx264', '-preset', ffPreset, '-crf', ffCrf, '-pix_fmt', 'yuv420p',
+    '-c:a', 'aac', '-b:a', ffAudioBitrate, '-ar', '48000', '-af', 'apad', '-movflags', '+faststart', rawMp4
   ], { stdio: 'pipe', windowsHide: true });
+  const captioned = maybeBurnSceneCaptions(jobDir, sid, rawMp4, wordsPath, sc.caption_style || captionStyle, fps);
+  if (captioned !== outMp4) fs.copyFileSync(captioned, outMp4);
   return outMp4;
 }
 
@@ -851,7 +1276,7 @@ function assembleWithTransitions(mp4Parts, assembledMp4, transition, transDur, f
   const filterParts = [];
   for (let i = 0; i < mp4Parts.length; i++) {
     filterParts.push(`[${i}:v]settb=AVTB,fps=${fps},format=yuv420p[v${i}]`);
-    filterParts.push(`[${i}:a]aresample=24000,aformat=sample_fmts=fltp:channel_layouts=mono[a${i}]`);
+    filterParts.push(`[${i}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo[a${i}]`);
   }
 
   let curV = 'v0';
@@ -872,8 +1297,8 @@ function assembleWithTransitions(mp4Parts, assembledMp4, transition, transDur, f
     '-y', ...inputs,
     '-filter_complex', filterParts.join(';'),
     '-map', `[${curV}]`, '-map', `[${curA}]`,
-    '-c:v', 'libx264', '-preset', 'medium', '-crf', '18', '-pix_fmt', 'yuv420p',
-    '-c:a', 'aac', '-b:a', '192k', '-movflags', '+faststart', assembledMp4
+    '-c:v', 'libx264', '-preset', 'slow', '-crf', '16', '-pix_fmt', 'yuv420p',
+    '-c:a', 'aac', '-b:a', '256k', '-ar', '48000', '-movflags', '+faststart', assembledMp4
   ], { stdio: 'pipe', windowsHide: true });
 }
 
@@ -921,6 +1346,7 @@ function runQc(mp4Path, expectedW, expectedH, expectedFps) {
 }
 
 (async () => {
+  loadProjectEnv();
   const tStart = Date.now();
   const jobDir = process.argv[2];
   if (!jobDir) throw new Error('Missing job_dir argument');
@@ -929,15 +1355,21 @@ function runQc(mp4Path, expectedW, expectedH, expectedFps) {
 
   const profile = (project.output && project.output.profile) || 'master';
   const aspectRatio = (project.output && project.output.aspect_ratio) || '9:16';
-  const LW = aspectRatio === '16:9' ? 1280 : 720;
-  const LH = aspectRatio === '16:9' ? 720 : 1280;
+  const LW = aspectRatio === '16:9' ? 1280 : (aspectRatio === '2.35:1' ? 1280 : 720);
+  const LH = aspectRatio === '16:9' ? 720 : (aspectRatio === '2.35:1' ? 545 : 1280);
   const scale = profile === 'preview' ? 1.0 : 1.5;
   const PW = Math.round(LW * scale);
-  const PH = Math.round(LH * scale);
+  const rawPH = Math.round(LH * scale);
+  const PH = rawPH % 2 === 0 ? rawPH : rawPH + 1;
   const fps = (project.output && project.output.fps) || (profile === 'preview' ? 15 : 30);
   const scenes = (project.script && project.script.scenes) || [];
   const voiceEngine = (project.style && project.style.voice_engine) || (project.voice && project.voice.engine) || 'piper';
   const voiceId = (project.style && project.style.voice_id) || (project.voice && project.voice.voice_id) || (voiceEngine === 'edge_tts' ? 'id-ID-GadisNeural' : 'id_ID-news_tts-medium');
+  const voiceRate = (project.style && project.style.voice_rate) || '+0%';
+  const voicePitch = (project.style && project.style.voice_pitch) || '+0Hz';
+  const voiceStylePrompt = (project.style && project.style.voice_style_prompt) || '';
+  const voicePreset = (project.style && project.style.voice_preset) || 'negara_gabut';
+  const captionStyle = (project.style && project.style.caption_style) || 'none';
 
   if (!scenes.length || scenes.length > 16) {
     throw new Error(`Invalid scene count: ${scenes.length} (allowed 1..16)`);
@@ -970,6 +1402,12 @@ function runQc(mp4Path, expectedW, expectedH, expectedFps) {
       if (!sc.image_path && !sc.image_prompt) throw new Error(`Scene ${sc.scene_id} (image_motion) requires image_path or image_prompt`);
     } else if (sType === 'ai_video') {
       if (!sc.video_path && !sc.video_prompt) throw new Error(`Scene ${sc.scene_id} (ai_video) requires video_path or video_prompt`);
+    } else if (sType === 'deep_3d_html') {
+      if (!sc.html_dir) throw new Error(`Scene ${sc.scene_id} (deep_3d_html) requires html_dir`);
+    } else if (sType === 'blender_py') {
+      if (!sc.blender_script && !sc.blender_script_path) {
+        throw new Error(`Scene ${sc.scene_id} (blender_py) requires blender_script or blender_script_path`);
+      }
     } else {
       throw new Error(`Scene ${sc.scene_id} unknown type: ${sType}`);
     }
@@ -993,9 +1431,25 @@ function runQc(mp4Path, expectedW, expectedH, expectedFps) {
     const wordsPath = path.join(jobDir, `scene_${sid}_words.json`);
     const norm = normalizedList[idx] || { spoken_text: sc.text, spans: [] };
 
-    if (voiceEngine === 'edge_tts') {
+    if (sc.voice_path && fs.existsSync(sc.voice_path)) {
+      execFileSync(PYTHON, [TTS_PREP_PY, 'prepare-external', sc.voice_path, wavPath], { stdio: 'pipe', windowsHide: true });
+    } else if (voiceEngine === 'gemini_tts') {
       try {
-        execFileSync(PYTHON, [TTS_EDGE_PY, voiceId, norm.spoken_text, wavPath], { stdio: 'pipe', windowsHide: true });
+        const gArgs = [TTS_GEMINI_PY, norm.spoken_text, wavPath, '--voice', voiceId || 'Puck', '--preset', voicePreset];
+        if (voiceStylePrompt) gArgs.push('--style-prompt', voiceStylePrompt);
+        execFileSync(PYTHON, gArgs, { stdio: 'pipe', windowsHide: true });
+      } catch (gemErr) {
+        ttsFallbackUsed = true;
+        ttsFallbackReason = String(gemErr.message || gemErr).slice(0, 200);
+        try {
+          execFileSync(PYTHON, [TTS_EDGE_PY, 'id-ID-ArdiNeural', norm.spoken_text, wavPath, voiceRate, voicePitch], { stdio: 'pipe', windowsHide: true });
+        } catch (_) {
+          execFileSync(PYTHON, [TTS_PY, MODEL, norm.spoken_text, wavPath], { stdio: 'pipe', windowsHide: true });
+        }
+      }
+    } else if (voiceEngine === 'edge_tts') {
+      try {
+        execFileSync(PYTHON, [TTS_EDGE_PY, voiceId, norm.spoken_text, wavPath, voiceRate, voicePitch], { stdio: 'pipe', windowsHide: true });
       } catch (edgeErr) {
         ttsFallbackUsed = true;
         ttsFallbackReason = String(edgeErr.message || edgeErr).slice(0, 200);
@@ -1031,10 +1485,11 @@ function runQc(mp4Path, expectedW, expectedH, expectedFps) {
   }
 
   const hasCanvas = sceneOutputs.some(item => !item.sc.type || item.sc.type === 'canvas');
-  const hasThreeD = sceneOutputs.some(item => item.sc.type === 'three_d');
+  const hasThreeD = sceneOutputs.some(item => item.sc.type === 'three_d' || item.sc.type === 'deep_3d_html');
+  const hasBlender = sceneOutputs.some(item => item.sc.type === 'blender_py');
   const canvasEngine = getCanvasEngine();
-  const concurrency = Math.min(sceneOutputs.length, Math.max(1, Number(project.output && project.output.concurrency) || 2));
-  writeStatus(jobDir, { state: 'rendering', progress: `Rendering ${sceneOutputs.length} scene(s) (${canvasEngine}${hasThreeD ? '+three_d' : ''}, concurrency=${concurrency})` });
+  const concurrency = hasBlender ? 1 : Math.min(sceneOutputs.length, Math.max(1, Number(project.output && project.output.concurrency) || 2));
+  writeStatus(jobDir, { state: 'rendering', progress: `Rendering ${sceneOutputs.length} scene(s) (${canvasEngine}${hasThreeD ? '+three_d' : ''}${hasBlender ? '+blender_py' : ''}, concurrency=${concurrency})` });
 
   let browser = null;
   if (hasThreeD || (hasCanvas && canvasEngine === 'chrome')) {
@@ -1052,14 +1507,20 @@ function runQc(mp4Path, expectedW, expectedH, expectedFps) {
       if (sType === 'three_d') {
         return renderThreeDScene(browser, jobDir, item, LW, LH, PW, PH, scale, fps, profile);
       }
+      if (sType === 'deep_3d_html') {
+        return renderDeep3DHtmlScene(browser, jobDir, item, LW, LH, PW, PH, scale, fps, profile, project);
+      }
+      if (sType === 'blender_py') {
+        return renderBlenderScene(jobDir, item, PW, PH, fps, profile, project, captionStyle);
+      }
       if (sType === 'boiling_title') {
         return renderBoilingTitleScene(jobDir, item, PW, PH, fps);
       }
       if (sType === 'image_motion') {
-        return renderImageMotionScene(jobDir, item, PW, PH, fps, aspectRatio);
+        return renderImageMotionScene(jobDir, item, PW, PH, fps, aspectRatio, captionStyle);
       }
       if (sType === 'ai_video') {
-        return renderAiVideoScene(jobDir, item, PW, PH, fps, aspectRatio);
+        return renderAiVideoScene(jobDir, item, PW, PH, fps, aspectRatio, captionStyle, profile);
       }
       if (canvasEngine === 'chrome') {
         return renderCanvasSceneChrome(browser, jobDir, item, LW, LH, PW, PH, scale, fps, profile);
@@ -1085,7 +1546,7 @@ function runQc(mp4Path, expectedW, expectedH, expectedFps) {
     assembleWithTransitions(mp4Parts, assembledMp4, transition, transDur, fps);
   } else {
     const listFile = path.join(jobDir, 'concat.txt');
-    fs.writeFileSync(listFile, mp4Parts.map(p => `file '${p.replace(/\\/g, '/')}'`).join('\n'), 'utf8');
+    fs.writeFileSync(listFile, mp4Parts.map(p => `file '${path.resolve(p).replace(/\\/g, '/')}'`).join('\n'), 'utf8');
     execFileSync(FFMPEG, ['-y', '-f', 'concat', '-safe', '0', '-i', listFile, '-c', 'copy', '-movflags', '+faststart', assembledMp4], { stdio: 'pipe', windowsHide: true });
   }
 
@@ -1108,7 +1569,9 @@ function runQc(mp4Path, expectedW, expectedH, expectedFps) {
     throw new Error('Blocked by STRICT_FREE_MODE: paid bgm_prompt is disabled. Use bgm_path or bgm_preset.');
   }
 
-  const mixArgs = [AUDIO_MIX_PY, 'master-mix', assembledMp4, mixedMp4, '--loudnorm'];
+  const targetLufs = (project.style && project.style.target_lufs !== undefined) ? Number(project.style.target_lufs) : -14;
+  const bgmVolume = (project.style && project.style.bgm_volume !== undefined) ? Number(project.style.bgm_volume) : 0.18;
+  const mixArgs = [AUDIO_MIX_PY, 'master-mix', assembledMp4, mixedMp4, '--loudnorm', '--target-lufs', String(targetLufs), '--bgm-volume', String(bgmVolume)];
   if (bgmPath && fs.existsSync(bgmPath)) {
     mixArgs.push('--bgm', bgmPath);
   }
