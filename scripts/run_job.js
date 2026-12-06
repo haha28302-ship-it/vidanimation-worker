@@ -830,8 +830,9 @@ async function renderBlenderScene(jobDir, item, PW, PH, fps, profile, project, c
   }
 
   const previewStillsOnly = Boolean(sc.preview_stills_only || (project.output && project.output.preview_stills_only));
-  const renderW = previewStillsOnly ? Math.max(2, Math.round(PW * 0.5) & ~1) : PW;
-  const renderH = previewStillsOnly ? Math.max(2, Math.round(PH * 0.5) & ~1) : PH;
+  const renderScale = Number(sc.render_scale) || (previewStillsOnly ? 0.5 : 1.0);
+  const renderW = Math.max(2, Math.round(PW * renderScale) & ~1);
+  const renderH = Math.max(2, Math.round(PH * renderScale) & ~1);
 
   let stillFrames = [];
   if (previewStillsOnly) {
@@ -978,7 +979,7 @@ async function renderBlenderScene(jobDir, item, PW, PH, fps, profile, project, c
   const framePattern = path.join(outFramesDir, 'frame_%05d.png');
   execFileSync(FFMPEG, [
     '-y', '-framerate', String(fps), '-start_number', '0', '-i', framePattern, '-i', sceneAudio,
-    '-vf', `scale=${PW}:${PH}:force_original_aspect_ratio=increase,crop=${PW}:${PH},fps=${fps},format=yuv420p`,
+    '-vf', `scale=${PW}:${PH}:flags=lanczos:force_original_aspect_ratio=increase,crop=${PW}:${PH},fps=${fps},format=yuv420p`,
     '-t', String(dur),
     '-c:v', 'libx264', '-preset', ffPreset, '-crf', ffCrf, '-pix_fmt', 'yuv420p',
     '-c:a', 'aac', '-b:a', ffAudioBitrate, '-ar', '48000', '-af', 'apad', '-movflags', '+faststart', rawMp4
