@@ -22,12 +22,16 @@ def configure_render(scene, width, height, fps=30, samples=28, engine="CYCLES"):
         except Exception:
             pass
         scene.cycles.use_adaptive_sampling = True
-        scene.cycles.adaptive_threshold = 0.025
-        scene.cycles.max_bounces = 6
-        scene.cycles.diffuse_bounces = 3
-        scene.cycles.glossy_bounces = 3
-        scene.cycles.transmission_bounces = 4
+        scene.cycles.adaptive_threshold = 0.035
+        scene.cycles.max_bounces = 4
+        scene.cycles.diffuse_bounces = 2
+        scene.cycles.glossy_bounces = 2
+        scene.cycles.transmission_bounces = 2
         scene.cycles.transparent_max_bounces = 6
+        try:
+            scene.render.use_persistent_data = True
+        except Exception:
+            pass
 
     try:
         scene.view_settings.view_transform = "AgX"

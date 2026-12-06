@@ -98,10 +98,12 @@ function findFiles(dir, pred, out = []) {
       continue;
     }
     runObj = curlJson(token, `https://api.github.com/repos/${repo}/actions/runs/${runId}`);
-    const jobsRes = curlJson(token, `https://api.github.com/repos/${repo}/actions/runs/${runId}/jobs?per_page=20`);
+    const jobsRes = curlJson(token, `https://api.github.com/repos/${repo}/actions/runs/${runId}/jobs?per_page=30`);
     const pct = estimatePct(jobsRes.jobs || []);
-    const shardsDone = (jobsRes.jobs || []).filter(j => j.name.startsWith('render-blender-shards') && j.status === 'completed').length;
-    console.log(`[${pct}%] status=${runObj.status} shards=${shardsDone}/12 run_id=${runId}`);
+    const shardJobs = (jobsRes.jobs || []).filter(j => j.name.startsWith('render-blender-shards'));
+    const shardsDone = shardJobs.filter(j => j.status === 'completed').length;
+    const shardsTotal = shardJobs.length || 20;
+    console.log(`[${pct}%] status=${runObj.status} shards=${shardsDone}/${shardsTotal} run_id=${runId}`);
     if (runObj.status === 'completed') break;
   }
 

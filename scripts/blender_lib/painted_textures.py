@@ -130,7 +130,7 @@ def make_painted_material(
     ramp.color_ramp.elements[2].color = highlight_color
 
     ao = nt.nodes.new("ShaderNodeAmbientOcclusion")
-    ao.samples = 8
+    ao.samples = 2
     ao.inputs["Distance"].default_value = 0.35
 
     mix_ao = nt.nodes.new("ShaderNodeMix")
