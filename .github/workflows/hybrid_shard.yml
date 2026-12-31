@@ -1,0 +1,237 @@
+name: Engine-Vid Hybrid Shards (Blender 4.4.3)
+
+run-name: "Hybrid ${{ inputs.job_id }}"
+
+on:
+  workflow_dispatch:
+    inputs:
+      job_id:
+        description: "Unique render job identifier"
+        required: true
+        type: string
+      release_tag:
+        description: "Temporary GitHub release tag holding the job zip"
+        required: true
+        type: string
+      asset_name:
+        description: "Job zip asset filename attached to the release"
+        required: true
+        type: string
+      plan_b64:
+        description: "Gzip+Base64 JSON array of chunk specs (max 20 parallel shards)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  plan-matrix:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      matrix: ${{ steps.decode.outputs.matrix }}
+      shard_count: ${{ steps.decode.outputs.shard_count }}
+    steps:
+      - name: Decode hybrid chunk plan
+        id: decode
+        env:
+          PLAN_B64: ${{ inputs.plan_b64 }}
+        run: |
+          python3 - <<'PY'
+          import base64, gzip, json, os
+          raw = gzip.decompress(base64.b64decode(os.environ["PLAN_B64"].strip())).decode("utf-8")
+          chunks = json.loads(raw)
+          if not isinstance(chunks, list) or not (1 <= len(chunks) <= 20):
+              raise ValueError(f"Expected 1..20 chunks, got {type(chunks).__name__} len={len(chunks) if isinstance(chunks, list) else -1}")
+          for c in chunks:
+              c["id"] = f"c{int(c['chunk_idx']):02d}_z{c['zone']}_{int(c['frame_start'])}_{int(c['frame_end'])-1}"
+          out = os.environ["GITHUB_OUTPUT"]
+          with open(out, "a", encoding="utf-8") as fh:
+              fh.write("matrix=" + json.dumps(chunks, separators=(",", ":")) + "\n")
+              fh.write(f"shard_count={len(chunks)}\n")
+          print(f"Planned {len(chunks)} GitHub Actions render shard(s).")
+          PY
+
+  render-shard:
+    needs: plan-matrix
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      max-parallel: 20
+      matrix:
+        chunk: ${{ fromJson(needs.plan-matrix.outputs.matrix) }}
+
+    steps:
+      - name: Install headless Blender runtime libs & FFmpeg
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends \
+            libx11-6 libxi6 libxxf86vm1 libxfixes3 libxrender1 libgl1 libsm6 libxkbcommon0 libegl1 libxext6 xz-utils ffmpeg
+
+      - name: Cache Blender 4.4.3 Linux x64 (parity with Kaggle)
+        id: cache-blender
+        uses: actions/cache@v4
+        with:
+          path: /tmp/blender
+          key: blender-linux-4.4.3-x64-v1
+
+      - name: Download Blender 4.4.3 Linux x64
+        if: steps.cache-blender.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p /tmp/blender
+          curl -fSL --retry 4 --retry-delay 3 -o /tmp/blender.tar.xz \
+            "https://download.blender.org/release/Blender4.4/blender-4.4.3-linux-x64.tar.xz"
+          tar -xf /tmp/blender.tar.xz -C /tmp/blender --strip-components=1
+          rm -f /tmp/blender.tar.xz
+          /tmp/blender/blender --version
+
+      - name: Download job zip from temporary release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ inputs.release_tag }}
+          ASSET: ${{ inputs.asset_name }}
+        run: |
+          mkdir -p /tmp/work /tmp/out
+          curl -fSL --retry 5 --retry-delay 3 \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            -o /tmp/job.zip \
+            "https://github.com/${REPO}/releases/download/${TAG}/${ASSET}"
+          ls -lh /tmp/job.zip
+
+      - name: Render shard ${{ matrix.chunk.id }} & encode -crf 15 MP4
+        env:
+          CHUNK_JSON: ${{ toJson(matrix.chunk) }}
+        run: |
+          python3 - <<'PY'
+          import json, os, shutil, subprocess, time, zipfile
+          from pathlib import Path
+
+          t0 = time.time()
+          chunk = json.loads(os.environ["CHUNK_JSON"])
+          cidx = int(chunk["chunk_idx"])
+          zname = str(chunk.get("zone", "ALL"))
+          f0 = int(chunk["frame_start"])
+          f1 = int(chunk["frame_end"])
+          n_frames = f1 - f0
+
+          work_dir = Path("/tmp/work/job")
+          if work_dir.exists():
+              shutil.rmtree(work_dir)
+          work_dir.mkdir(parents=True, exist_ok=True)
+          with zipfile.ZipFile("/tmp/job.zip", "r") as zf:
+              zf.extractall(work_dir)
+
+          manifest = json.loads((work_dir / "kaggle_manifest.json").read_text(encoding="utf-8"))
+          frames_dir = work_dir / f"chunk_{cidx:02d}_frames"
+          frames_dir.mkdir(parents=True, exist_ok=True)
+
+          meta = {
+              "width": int(manifest["width"]),
+              "height": int(manifest["height"]),
+              "fps": int(manifest["fps"]),
+              "duration": float(manifest["duration"]),
+              "samples": int(manifest["samples"]),
+              "adaptive_threshold": float(manifest.get("adaptive_threshold", 0.025)),
+              "render_engine": str(manifest.get("render_engine", "CYCLES")),
+              "out_frames_dir": str(frames_dir),
+              "frame_start": f0,
+              "frame_end": f1,
+              "only_zone": zname,
+              "persistent_data": (zname.upper() != "C"),
+          }
+          meta_path = work_dir / f"_gh_chunk_{cidx:02d}_meta.json"
+          meta_path.write_text(json.dumps(meta, indent=2), encoding="utf-8")
+
+          env = os.environ.copy()
+          env["ENGINE_VID_USE_GPU"] = "0"
+          env["ENGINE_VID_REQUIRE_GPU"] = "0"
+          env["ENGINE_VID_ROOT"] = str(work_dir)
+          env["ENGINE_VID_JOB_DIR"] = str(work_dir)
+
+          cmd = [
+              "/tmp/blender/blender", "-b", "--python-exit-code", "1",
+              "--python", str(work_dir / manifest["scene_py"]),
+              "--", str(meta_path),
+          ]
+          tag = f"GH/C{cidx:02d}/Zone{zname}[{f0}..{f1-1}]"
+          print(f"[{tag}] START ({n_frames}f, {meta['width']}x{meta['height']}, {meta['samples']}s, CPU={os.cpu_count()})", flush=True)
+          t_r = time.time()
+          proc = subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+          tail = []
+          saved = 0
+          for line in proc.stdout:
+              line = line.rstrip()
+              tail.append(line)
+              if len(tail) > 50:
+                  tail.pop(0)
+              if "Saved:" in line:
+                  saved += 1
+                  if saved == 1 or saved % 5 == 0 or saved == n_frames:
+                      print(f"[{tag}] {saved}/{n_frames} ({time.time() - t_r:.1f}s) | {line}", flush=True)
+              elif any(k in line for k in ("CYCLES_RESOLVED", "Error", "Traceback", "RENDER_OK")):
+                  print(f"[{tag}] {line}", flush=True)
+          rc = proc.wait()
+          if rc != 0:
+              print("\n".join(tail), flush=True)
+              raise RuntimeError(f"{tag} failed with exit code {rc}")
+
+          missing = [f for f in range(f0, f1) if not (frames_dir / f"frame_{f:05d}.png").exists() or (frames_dir / f"frame_{f:05d}.png").stat().st_size == 0]
+          if missing:
+              raise RuntimeError(f"{tag} missing frames: {missing[:10]}")
+
+          render_dt = time.time() - t_r
+          out_root = Path("/tmp/out")
+          out_root.mkdir(parents=True, exist_ok=True)
+          mp4_name = f"chunk_{cidx:02d}_{f0:05d}_{f1-1:05d}.mp4"
+          out_mp4 = out_root / mp4_name
+          fps = int(manifest["fps"])
+          subprocess.run([
+              "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+              "-framerate", str(fps),
+              "-start_number", str(f0),
+              "-i", str(frames_dir / "frame_%05d.png"),
+              "-frames:v", str(n_frames),
+              "-c:v", "libx264", "-pix_fmt", "yuv420p",
+              "-crf", "15", "-preset", "fast",
+              "-g", str(fps), "-keyint_min", str(fps), "-sc_threshold", "0",
+              "-movflags", "+faststart",
+              str(out_mp4),
+          ], check=True)
+
+          raw = subprocess.check_output([
+              "ffprobe", "-v", "error", "-count_packets", "-select_streams", "v:0",
+              "-show_entries", "stream=nb_read_packets,width,height", "-of", "json", str(out_mp4),
+          ], text=True)
+          st = json.loads(raw)["streams"][0]
+          if int(st["nb_read_packets"]) != n_frames:
+              raise RuntimeError(f"{tag} encoded frames {st['nb_read_packets']} != {n_frames}")
+
+          rep = {
+              "status": "OK",
+              "backend": "github_cpu",
+              "cpu_count": os.cpu_count(),
+              "job_id": manifest["job_id"],
+              "chunk_idx": cidx,
+              "zone": zname,
+              "frame_start": f0,
+              "frame_end": f1,
+              "frame_count": n_frames,
+              "render_elapsed_sec": round(render_dt, 2),
+              "total_elapsed_sec": round(time.time() - t0, 2),
+              "sec_per_frame": round(render_dt / max(1, n_frames), 3),
+              "mp4_name": mp4_name,
+              "size_mb": round(out_mp4.stat().st_size / (1024 * 1024), 2),
+          }
+          (out_root / f"chunk_{cidx:02d}_report.json").write_text(json.dumps(rep, indent=2), encoding="utf-8")
+          print(f"[{tag}] DONE in {render_dt:.1f}s ({rep['sec_per_frame']:.2f} s/f) -> {mp4_name} ({rep['size_mb']} MB)", flush=True)
+          PY
+
+      - name: Upload compact chunk MP4 artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: gh-chunk-${{ inputs.job_id }}-${{ matrix.chunk.chunk_idx }}
+          retention-days: 1
+          path: /tmp/out/*
